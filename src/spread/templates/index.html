@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Spread — Ironclad Systems</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+</head>
+
+<body class="bg-zinc-950 text-zinc-100 min-h-screen font-sans antialiased">
+    <div class="max-w-2xl mx-auto px-4 py-6">
+        <!-- Header -->
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4 mb-5">
+            <div>
+                <div class="flex items-center gap-2">
+                    <h1 class="text-xl font-bold tracking-tight">SPREAD</h1>
+                    <span
+                        class="text-xs font-mono px-2 py-0.5 rounded {{ 'bg-sky-900/60 text-sky-300 border border-sky-700' if mode == 'PAPER' else ('bg-amber-900/60 text-amber-300 border border-amber-700' if mode == 'DEMO' else 'bg-emerald-900/60 text-emerald-300 border border-emerald-700') }}">
+                        {{ mode }}
+                    </span>
+                    <span
+                        class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
+                        Odds API: {{ quota.remaining }} left ({{ quota.daily_allowance }}/d · {{ quota.throttle_mode }})
+                    </span>
+                </div>
+                <p class="text-xs text-zinc-400 mt-1">Kalshi Edge Scanner &amp; Guarded Execution</p>
+            </div>
+            <form hx-post="/scan" hx-target="#edge-list" hx-indicator="#scan-spinner" class="flex items-center gap-2">
+                <input type="hidden" name="sort" id="scan-sort-input" value="{{ sort_by or 'date_edge' }}" />
+                <label class="text-xs text-zinc-400" title="Set to -10 to load full slate for testing">Min %</label>
+                <input type="number" name="min_edge_pct" step="0.5" value="2.5"
+                    class="w-16 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
+                <button type="submit"
+                    class="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium flex items-center gap-2">
+                    <span>Scan Now</span>
+                    <span id="scan-spinner" class="htmx-indicator animate-spin">⟳</span>
+                </button>
+            </form>
+        </header>
+
+        <!-- KPI / Bankroll Bar -->
+        <div class="grid grid-cols-3 gap-3 mb-5">
+            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+                <div class="text-xs text-zinc-400">Cash</div>
+                <div class="text-lg font-mono font-semibold">${{ balance.cash }}</div>
+            </div>
+            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+                <div class="text-xs text-zinc-400">Portfolio</div>
+                <div class="text-lg font-mono font-semibold">${{ balance.portfolio }}</div>
+            </div>
+            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+                <div class="text-xs text-zinc-400">Daily Spend</div>
+                <div class="text-lg font-mono font-semibold">${{ daily_spend }} <span class="text-xs text-zinc-500">/
+                        ${{ max_daily }}</span></div>
+            </div>
+        </div>
+
+        <!-- 3-View Switcher under KPI -->
+        <nav id="view-tabs" class="grid grid-cols-3 gap-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-1 mb-5">
+            <button type="button" hx-get="/views/leads" hx-target="#view-content" onclick="setActiveTab('leads')"
+                id="tab-btn-leads"
+                class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'leads' else 'text-zinc-400 hover:text-zinc-200' }}">
+                Leads
+            </button>
+            <button type="button" hx-get="/views/positions" hx-target="#view-content"
+                onclick="setActiveTab('positions')" id="tab-btn-positions"
+                class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'positions' else 'text-zinc-400 hover:text-zinc-200' }}">
+                Positions
+            </button>
+            <button type="button" hx-get="/views/orders" hx-target="#view-content" onclick="setActiveTab('orders')"
+                id="tab-btn-orders"
+                class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'orders' else 'text-zinc-400 hover:text-zinc-200' }}">
+                Orders
+            </button>
+        </nav>
+
+        <!-- Active View Container -->
+        <div id="view-content">
+            {% include "partials/view_panel.html" %}
+        </div>
+    </div>
+
+    <script>
+        function setActiveTab(name) {
+            for (const t of ["leads", "positions", "orders"]) {
+                const el = document.getElementById("tab-btn-" + t);
+                if (!el) continue;
+                if (t === name) {
+                    el.className = "py-2 rounded-lg text-xs font-mono font-semibold transition bg-indigo-600 text-white";
+                } else {
+                    el.className = "py-2 rounded-lg text-xs font-mono font-semibold transition text-zinc-400 hover:text-zinc-200";
+                }
+            }
+            const url = new URL(window.location);
+            url.searchParams.set("tab", name);
+            window.history.replaceState({}, "", url);
+        }
+
+        function getCurrentSort() {
+            const hiddenSort = document.getElementById("scan-sort-input");
+            return (hiddenSort && hiddenSort.value) || "date_edge";
+        }
+
+        function getCurrentEdgeView() {
+            const btn = document.getElementById("toggle-dismissed-btn");
+            return (btn && btn.dataset.edgeView) || "open";
+        }
+
+        function refreshEdgesList(sortMode, edgeView) {
+            const target = document.getElementById("edge-list");
+            if (!target || typeof htmx === "undefined") return;
+            htmx.ajax("GET", `/edges?sort=${encodeURIComponent(sortMode)}&edge_view=${encodeURIComponent(edgeView)}`, {
+                target: "#edge-list",
+                swap: "innerHTML",
+            });
+        }
+
+        function selectLeadSort(mode) {
+            document.querySelectorAll("[data-sort-btn]").forEach((btn) => {
+                if (btn.dataset.sortBtn === mode) {
+                    btn.className = "px-2.5 py-1 rounded-md transition bg-indigo-600 text-white";
+                } else {
+                    btn.className = "px-2.5 py-1 rounded-md transition text-zinc-400 hover:text-zinc-200";
+                }
+            });
+            const hiddenSort = document.getElementById("scan-sort-input");
+            if (hiddenSort) hiddenSort.value = mode;
+            const url = new URL(window.location);
+            url.searchParams.set("sort", mode);
+            window.history.replaceState({}, "", url);
+            refreshEdgesList(mode, getCurrentEdgeView());
+        }
+
+        function toggleDismissedView(btn) {
+            const nextView = btn.dataset.edgeView === "dismissed" ? "open" : "dismissed";
+            btn.dataset.edgeView = nextView;
+            if (nextView === "dismissed") {
+                btn.textContent = "Back to Open";
+                btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-amber-950/70 text-amber-300 border-amber-700/80";
+            } else {
+                btn.textContent = "View Dismissed";
+                btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200";
+            }
+            const url = new URL(window.location);
+            url.searchParams.set("edge_view", nextView);
+            window.history.replaceState({}, "", url);
+            refreshEdgesList(getCurrentSort(), nextView);
+        }
+    </script>
+</body>
+
+</html>

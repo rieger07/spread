@@ -1,0 +1,54 @@
+{% if active_tab == "positions" %}
+<section>
+    <div class="flex items-center justify-between mb-3">
+        <h2 class="text-xs font-mono uppercase tracking-wider text-zinc-400">Active Positions</h2>
+        <button hx-get="/views/positions" hx-target="#view-content"
+            class="text-xs text-indigo-400 hover:text-indigo-300">
+            Refresh
+        </button>
+    </div>
+    <div id="active-positions" hx-get="/positions" hx-trigger="every 10s">
+        {% include "partials/positions.html" %}
+    </div>
+</section>
+{% elif active_tab == "orders" %}
+<section>
+    <div class="flex items-center justify-between mb-3">
+        <h2 class="text-xs font-mono uppercase tracking-wider text-zinc-400">Resting Orders</h2>
+        <button hx-get="/views/orders" hx-target="#view-content" class="text-xs text-indigo-400 hover:text-indigo-300">
+            Refresh
+        </button>
+    </div>
+    <div id="open-orders" hx-get="/orders" hx-trigger="every 10s">
+        {% include "partials/orders.html" %}
+    </div>
+</section>
+{% else %}
+<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <div class="flex items-center gap-2">
+        <span class="text-xs font-mono uppercase tracking-wider text-zinc-400">Sort Leads</span>
+        <button type="button" id="toggle-dismissed-btn" data-edge-view="{{ edge_view or 'open' }}"
+            onclick="toggleDismissedView(this)"
+            class="text-[11px] font-mono px-2 py-0.5 rounded border transition {{ 'bg-amber-950/70 text-amber-300 border-amber-700/80' if edge_view == 'dismissed' else 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200' }}">
+            {{ 'Back to Open' if edge_view == 'dismissed' else 'View Dismissed (' ~ (dismissed_count or 0) ~ ')' }}
+        </button>
+    </div>
+    <div class="inline-flex rounded-lg bg-zinc-900 border border-zinc-800 p-0.5 text-[11px] font-mono">
+        <button type="button" onclick="selectLeadSort('date_edge')" data-sort-btn="date_edge"
+            class="px-2.5 py-1 rounded-md transition {{ 'bg-indigo-600 text-white' if sort_by == 'date_edge' else 'text-zinc-400 hover:text-zinc-200' }}">
+            Soonest + Edge
+        </button>
+        <button type="button" onclick="selectLeadSort('edge')" data-sort-btn="edge"
+            class="px-2.5 py-1 rounded-md transition {{ 'bg-indigo-600 text-white' if sort_by == 'edge' else 'text-zinc-400 hover:text-zinc-200' }}">
+            Highest Edge
+        </button>
+        <button type="button" onclick="selectLeadSort('date')" data-sort-btn="date"
+            class="px-2.5 py-1 rounded-md transition {{ 'bg-indigo-600 text-white' if sort_by == 'date' else 'text-zinc-400 hover:text-zinc-200' }}">
+            Soonest
+        </button>
+    </div>
+</div>
+<div id="edge-list" class="space-y-3">
+    {% include "partials/edges.html" %}
+</div>
+{% endif %}
