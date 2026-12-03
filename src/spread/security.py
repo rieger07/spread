@@ -267,14 +267,16 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
         csrf_cookie_raw = request.cookies.get(CSRF_COOKIE_NAME, "")
         csrf_cookie_data = verify_payload(csrf_cookie_raw, settings.csrf_signing_secret())
-        has_valid_csrf_cookie = bool(
-            csrf_cookie_data and isinstance(csrf_cookie_data.get("csrf"), str)
+        raw_cookie_csrf = csrf_cookie_data.get("csrf") if csrf_cookie_data else None
+        cookie_csrf: str | None = (
+            raw_cookie_csrf if isinstance(raw_cookie_csrf, str) else None
         )
+        has_valid_csrf_cookie = cookie_csrf is not None
         request.state.has_valid_csrf_cookie = has_valid_csrf_cookie
 
         if path == "/login" and settings.mode == "password":
-            if has_valid_csrf_cookie:
-                csrf_val = str(csrf_cookie_data["csrf"])
+            if cookie_csrf is not None:
+                csrf_val = cookie_csrf
                 csrf_signed = None
             else:
                 csrf_val, csrf_signed = create_csrf_token(settings)
@@ -320,16 +322,16 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 return _add_security_headers(
                     PlainTextResponse("Forbidden: proxy identity required", status_code=403)
                 )
-            if has_valid_csrf_cookie:
-                session_csrf = str(csrf_cookie_data["csrf"])
+            if cookie_csrf is not None:
+                session_csrf = cookie_csrf
                 csrf_signed = None
             else:
                 session_csrf, csrf_signed = create_csrf_token(settings)
             request.state.csrf_token = session_csrf
         else:
             # disabled (with SPREAD_ALLOW_INSECURE_LOCAL=true)
-            if has_valid_csrf_cookie:
-                session_csrf = str(csrf_cookie_data["csrf"])
+            if cookie_csrf is not None:
+                session_csrf = cookie_csrf
                 csrf_signed = None
             else:
                 session_csrf, csrf_signed = create_csrf_token(settings)

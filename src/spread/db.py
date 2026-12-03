@@ -732,6 +732,8 @@ def record_paper_order(
                 now,
             ),
         )
+        if cur.lastrowid is None:
+            raise RuntimeError("Failed to retrieve paper order row ID")
         return int(cur.lastrowid)
 
 

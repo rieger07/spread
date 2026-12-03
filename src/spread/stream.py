@@ -235,8 +235,8 @@ async def _process_ws_payload(
             ask = _parse_dollars(msg.get("yes_ask_dollars"))
             if ask is None and msg.get("yes_ask") is not None:
                 ask = float(msg["yes_ask"]) / 100.0
-            final_bid = bid if bid is not None else prev["bid"]
-            final_ask = ask if ask is not None else prev["ask"]
+            final_bid = bid if bid is not None else _parse_dollars(prev["bid"])
+            final_ask = ask if ask is not None else _parse_dollars(prev["ask"])
             await asyncio.to_thread(
                 db.upsert_kalshi_snapshot,
                 ticker=ticker,
@@ -248,8 +248,8 @@ async def _process_ws_payload(
                 await asyncio.to_thread(
                     paper.try_fill_resting_paper_orders_for_quote,
                     ticker,
-                    final_bid,  # type: ignore[arg-type]
-                    final_ask,  # type: ignore[arg-type]
+                    final_bid,
+                    final_ask,
                 )
         return ticker_sid
 

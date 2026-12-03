@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
 from spread import db
 from spread.config import resolve_trading_mode, settings
@@ -133,7 +133,7 @@ class KalshiClient:
     def _sign(self, message: bytes) -> str:
         if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
             sig = self.private_key.sign(message)
-        else:
+        elif isinstance(self.private_key, rsa.RSAPrivateKey):
             sig = self.private_key.sign(
                 message,
                 padding.PSS(
@@ -142,6 +142,8 @@ class KalshiClient:
                 ),
                 hashes.SHA256(),
             )
+        else:
+            raise RuntimeError("Kalshi private key is not configured or unsupported")
         return base64.b64encode(sig).decode("utf-8")
 
     def _headers(self, method: str, path: str) -> dict[str, str]:

@@ -33,9 +33,7 @@ jobs:
       - name: Run Ruff lint checks
         run: uv run ruff check src tests
 
-      # Advisory until legacy modules carry full type annotations
       - name: Run mypy type checks
-        continue-on-error: true
         run: uv run mypy src
 
       - name: Run pytest suite
