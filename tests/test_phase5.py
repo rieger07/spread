@@ -640,3 +640,7 @@ class Phase5Tests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", bump_yml)
         self.assertIn("uv lock", bump_yml)
         self.assertIn("./.github/workflows/release.yml", bump_yml)
+
+        dep_yml = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        for eco in ('"uv"', '"github-actions"', '"docker"', '"docker-compose"'):
+            self.assertIn(eco, dep_yml)

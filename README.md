@@ -139,3 +139,4 @@ Workflows under [.github/workflows/](.github/workflows/) implement tag-driven Se
   git tag -a v0.2.0 -m "Release v0.2.0"
   git push origin main v0.2.0
   ```
+- **Dependabot ([dependabot.yml](.github/dependabot.yml)):** Opens weekly grouped PRs on Mondays for Python (`uv`), GitHub Actions (`github-actions`), `Dockerfile` (`docker`), and [docker-compose.yml](docker-compose.yml) (`docker-compose`).
