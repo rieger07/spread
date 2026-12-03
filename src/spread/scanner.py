@@ -267,7 +267,7 @@ def on_odds_response(response: httpx.Response) -> None:
         quota_manager.record_headers(
             dict(response.headers), fallback_cost=fallback_cost
         )
-        setattr(response, "_quota_recorded", True)
+        response._quota_recorded = True  # type: ignore[attr-defined]
 
 
 def normalize(name: str) -> str:
