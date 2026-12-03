@@ -1,0 +1,140 @@
+name: Bump & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer component to increment"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+        required: true
+      dry_run:
+        description: "Preview next version and run checks without committing/tagging"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: bump-release
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Bump Version & Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Compute next SemVer and update pyproject.toml
+        id: version
+        env:
+          BUMP_KIND: ${{ inputs.bump }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess, tomllib
+          from pathlib import Path
+
+          pyproject = Path("pyproject.toml")
+          raw = pyproject.read_text(encoding="utf-8")
+          current = str(tomllib.loads(raw)["project"]["version"]).strip()
+
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:.*)?", current)
+          if not m:
+              raise SystemExit(f"Unsupported current version format: {current!r}")
+
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          kind = os.environ["BUMP_KIND"]
+          if kind == "major":
+              next_ver = f"{major + 1}.0.0"
+          elif kind == "minor":
+              next_ver = f"{major}.{minor + 1}.0"
+          elif kind == "patch":
+              next_ver = f"{major}.{minor}.{patch + 1}"
+          else:
+              raise SystemExit(f"Unknown bump kind: {kind!r}")
+
+          next_tag = f"v{next_ver}"
+          exists = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{next_tag}"],
+              check=False,
+          )
+          if exists.returncode == 0:
+              raise SystemExit(f"Git tag {next_tag} already exists!")
+
+          updated, count = re.subn(
+              r'(^\[project\][\s\S]*?^version\s*=\s*")([^"]+)(")',
+              rf"\g<1>{next_ver}\g<3>",
+              raw,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update [project].version in pyproject.toml")
+
+          pyproject.write_text(updated, encoding="utf-8")
+          print(f"Bumped {current} -> {next_ver} ({next_tag})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={next_ver}\n")
+              out.write(f"tag={next_tag}\n")
+          PY
+
+      - name: Refresh uv.lock and verify lint + test suite
+        run: |
+          uv lock
+          uv sync --group dev
+          uv run ruff check src tests
+          uv run pytest -v
+
+      - name: Commit, tag, and push release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml uv.lock
+          git commit -m "chore(release): ${NEXT_TAG}"
+          git tag -a "${NEXT_TAG}" -m "Release ${NEXT_TAG}"
+          git push origin HEAD:main "${NEXT_TAG}"
+
+      - name: Dry-run summary
+        if: ${{ inputs.dry_run == true }}
+        run: |
+          {
+            echo "### Bump Dry Run"
+            echo "- Next version: \`${{ steps.version.outputs.version }}\`"
+            echo "- Next tag: \`${{ steps.version.outputs.tag }}\`"
+            echo "- Checks passed; no commit, tag, or release was created."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Trigger Release Pipeline
+    needs: bump
+    if: ${{ !inputs.dry_run }}
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.bump.outputs.tag }}
+    secrets: inherit

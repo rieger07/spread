@@ -1,0 +1,23 @@
+<div id="kpi-bar" hx-get="/kpis" hx-trigger="statsUpdated from:body" hx-swap="outerHTML"
+    class="grid grid-cols-3 gap-4 mb-6">
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
+        <div class="text-xs text-zinc-400 mb-1">Cash</div>
+        <div class="text-2xl font-bold text-zinc-100">${{ balance.cash }}</div>
+    </div>
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
+        <div class="text-xs text-zinc-400 mb-1">Portfolio</div>
+        <div class="text-2xl font-bold text-zinc-100">${{ balance.portfolio }}</div>
+    </div>
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
+        <div class="text-xs text-zinc-400 mb-1">
+            Daily Spend
+            {% if daily_spend_verified is defined and not daily_spend_verified %}
+            <span class="text-[10px] font-mono text-amber-400">(local)</span>
+            {% endif %}
+        </div>
+        <div class="text-2xl font-bold text-zinc-100">
+            ${{ "%.2f"|format(daily_spend) }}
+            <span class="text-sm font-normal text-zinc-500">/ ${{ "%.2f"|format(max_daily_spend) }}</span>
+        </div>
+    </div>
+</div>

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sign In — Spread</title>
+    <link rel="stylesheet" href="/static/app.css" />
+</head>
+
+<body class="bg-zinc-950 text-zinc-100 min-h-screen font-sans antialiased flex items-center justify-center px-4">
+    <div class="w-full max-w-sm bg-zinc-900 border border-zinc-800 rounded-2xl p-6 shadow-xl">
+        <div class="mb-5">
+            <h1 class="text-xl font-bold tracking-tight">SPREAD</h1>
+            <p class="text-xs text-zinc-400 mt-1">Owner authentication required</p>
+        </div>
+
+        {% if error %}
+        <div class="mb-4 p-3 rounded-lg bg-red-950/60 border border-red-700 text-red-200 text-xs">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        <form method="post" action="/login" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <div>
+                <label for="password" class="block text-xs font-mono text-zinc-400 mb-1.5">Password</label>
+                <input id="password" name="password" type="password" autocomplete="current-password" required autofocus
+                    class="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500" />
+            </div>
+            <button type="submit"
+                class="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white transition">
+                Sign In
+            </button>
+        </form>
+    </div>
+</body>
+
+</html>

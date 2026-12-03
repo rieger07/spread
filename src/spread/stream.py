@@ -1,19 +1,22 @@
 import asyncio
 import json
-import threading
-import time
-from datetime import UTC, datetime
+import logging
+import os
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import websockets
 
-from spread import db
-from spread.kalshi import KALSHI_ENV, kalshi_client
+from spread import db, paper
+from spread import kalshi as kalshi_mod
+from spread.alerts import alert_manager
+from spread.config import settings
+from spread.kalshi import kalshi_client
 
-WS_URLS = {
-    "demo": "wss://demo-api.kalshi.co/trade-api/ws/v2",
-    "prod": "wss://api.elections.kalshi.com/trade-api/ws/v2",
-}
+logger = logging.getLogger("spread.stream")
+
+WS_URL = settings.kalshi_ws_url
+METADATA_CACHE_TTL_SECONDS = settings.kalshi_meta_cache_ttl
 
 
 def _parse_dollars(val: Any) -> float | None:
@@ -25,123 +28,355 @@ def _parse_dollars(val: Any) -> float | None:
         return None
 
 
+def _empty_quote() -> dict[str, float | str | None]:
+    return {
+        "bid": None,
+        "ask": None,
+        "title": "",
+        "subtitle": "",
+        "meta_hydrated_at": None,
+        "updated_at": None,
+    }
+
+
+def hydrate_quotes_batch(
+    tickers: list[str], force: bool = False
+) -> dict[str, dict[str, float | str | None]]:
+    """Return cached quotes and batch-hydrate any missing/stale entries in one REST pass."""
+    unique = sorted({t for t in tickers if t})
+    if not unique:
+        return {}
+
+    quotes = db.get_kalshi_quotes(unique)
+    now_dt = datetime.now(UTC)
+    stale: list[str] = []
+
+    for t in unique:
+        q = quotes.get(t)
+        if force or q is None:
+            stale.append(t)
+            continue
+        has_prices = (q.get("bid") is not None) or (q.get("ask") is not None)
+        meta_fresh = False
+        meta_ts = q.get("meta_hydrated_at")
+        if isinstance(meta_ts, str) and meta_ts:
+            try:
+                parsed = datetime.fromisoformat(meta_ts.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                meta_fresh = (now_dt - parsed) < timedelta(
+                    seconds=METADATA_CACHE_TTL_SECONDS
+                )
+            except ValueError:
+                meta_fresh = False
+        if not (has_prices and meta_fresh):
+            stale.append(t)
+
+    if stale:
+        try:
+            fetched = kalshi_client.fetch_markets_batch(stale)
+        except Exception as exc:
+            logger.warning("Batch quote hydration failed for %d tickers: %s", len(stale), exc)
+            fetched = {}
+
+        now_iso = now_dt.isoformat()
+        for t in stale:
+            prev = quotes.get(t) or _empty_quote()
+            m = fetched.get(t)
+            if m is None:
+                quotes.setdefault(t, prev)
+                continue
+
+            bid = _parse_dollars(m.get("yes_bid_dollars"))
+            if bid is None and m.get("yes_bid") is not None:
+                bid = float(m["yes_bid"]) / 100.0
+            ask = _parse_dollars(m.get("yes_ask_dollars"))
+            if ask is None and m.get("yes_ask") is not None:
+                ask = float(m["yes_ask"]) / 100.0
+            title = (m.get("title") or "").strip()
+            subtitle = (m.get("yes_sub_title") or m.get("subtitle") or "").strip()
+
+            final_bid = bid if bid is not None else prev["bid"]
+            final_ask = ask if ask is not None else prev["ask"]
+            final_title = title or str(prev["title"] or "")
+            final_subtitle = subtitle or str(prev["subtitle"] or "")
+
+            db.upsert_kalshi_snapshot(
+                ticker=t,
+                ask=final_ask,  # type: ignore[arg-type]
+                bid=final_bid,  # type: ignore[arg-type]
+                title=final_title,
+                subtitle=final_subtitle,
+                meta_hydrated_at=now_iso,
+                updated_at=now_iso,
+            )
+            quotes[t] = {
+                "bid": final_bid,
+                "ask": final_ask,
+                "title": final_title,
+                "subtitle": final_subtitle,
+                "meta_hydrated_at": now_iso,
+                "updated_at": now_iso,
+            }
+
+    return {t: quotes.get(t, _empty_quote()) for t in unique}
+
+
 def hydrate_quote(ticker: str) -> dict[str, float | str | None]:
-    quote = db.get_kalshi_quote(ticker)
-    has_prices = quote["bid"] is not None or quote["ask"] is not None
-    has_meta = bool(quote.get("title") or quote.get("subtitle"))
-    if has_prices and has_meta:
-        return quote
-
-    if not kalshi_client.configured:
-        return quote
-
-    try:
-        data = kalshi_client.request("GET", f"/markets/{ticker}")
-        m = data.get("market", {})
-        bid = _parse_dollars(m.get("yes_bid_dollars"))
-        if bid is None and m.get("yes_bid") is not None:
-            bid = float(m["yes_bid"]) / 100.0
-        ask = _parse_dollars(m.get("yes_ask_dollars"))
-        if ask is None and m.get("yes_ask") is not None:
-            ask = float(m["yes_ask"]) / 100.0
-        title = (m.get("title") or "").strip()
-        subtitle = (m.get("yes_sub_title") or m.get("subtitle") or "").strip()
-        now = datetime.now(UTC).isoformat()
-        db.upsert_kalshi_snapshot(
-            ticker=ticker,
-            ask=ask,
-            updated_at=now,
-            bid=bid,
-            title=title,
-            subtitle=subtitle,
-        )
-        return {
-            "bid": bid if bid is not None else quote["bid"],
-            "ask": ask if ask is not None else quote["ask"],
-            "title": title or quote["title"],
-            "subtitle": subtitle or quote["subtitle"],
-            "updated_at": now,
-        }
-    except Exception:
-        return quote
+    return hydrate_quotes_batch([ticker]).get(ticker, _empty_quote())
 
 
 def _watched_tickers() -> list[str]:
     tickers: set[str] = set()
-    for o in kalshi_client.list_resting_orders():
-        if o.get("ticker"):
-            tickers.add(o["ticker"])
-    for p in kalshi_client.list_active_positions():
-        if p.get("ticker"):
-            tickers.add(p["ticker"])
-    for e in db.get_open_edges():
-        tickers.add(e["kalshi_ticker"])
+    now = datetime.now(UTC).isoformat()
+
+    with db.get_conn() as conn:
+        edge_rows = conn.execute(
+            "SELECT kalshi_ticker FROM edges WHERE status = 'open' AND commence_time > ?",
+            (now,),
+        ).fetchall()
+        tickers.update(r["kalshi_ticker"] for r in edge_rows if r["kalshi_ticker"])
+
+        if kalshi_mod.TRADING_MODE == "paper":
+            order_rows = conn.execute(
+                "SELECT kalshi_ticker FROM paper_orders WHERE status IN ('resting', 'filled')"
+            ).fetchall()
+        else:
+            order_rows = conn.execute(
+                "SELECT kalshi_ticker FROM orders WHERE env = 'prod' AND status = 'open'"
+            ).fetchall()
+        tickers.update(r["kalshi_ticker"] for r in order_rows if r["kalshi_ticker"])
+
+    if kalshi_mod.TRADING_MODE == "prod":
+        tickers.update(kalshi_client.get_cached_prod_position_tickers())
+
     return sorted(tickers)
 
 
-async def _ws_loop() -> None:
-    ws_url = WS_URLS.get(KALSHI_ENV, WS_URLS["demo"])
-    while True:
-        if not kalshi_client.configured:
-            await asyncio.sleep(10)
-            continue
+async def _sync_ws_subscriptions(
+    ws: Any,
+    subscribed: set[str],
+    desired: set[str],
+    ticker_sid: int | None,
+    msg_id: int,
+) -> int:
+    new_tickers = sorted(desired - subscribed)
+    if new_tickers:
+        await asyncio.to_thread(hydrate_quotes_batch, new_tickers)
+        if ticker_sid is not None:
+            cmd = {
+                "id": msg_id,
+                "cmd": "update_subscription",
+                "params": {
+                    "sids": [ticker_sid],
+                    "market_tickers": new_tickers,
+                    "action": "add_markets",
+                },
+            }
+        else:
+            cmd = {
+                "id": msg_id,
+                "cmd": "subscribe",
+                "params": {"channels": ["ticker"], "market_tickers": new_tickers},
+            }
+        await ws.send(json.dumps(cmd))
+        logger.info("Subscribed WS tickers: %s", new_tickers)
+        subscribed.update(new_tickers)
+        msg_id += 1
 
-        headers = kalshi_client._headers("GET", "/trade-api/ws/v2")
-        try:
-            async with websockets.connect(
-                ws_url, additional_headers=headers, ping_interval=20
-            ) as ws:
-                subscribed: set[str] = set()
-                msg_id = 1
-                while True:
-                    desired = set(_watched_tickers())
-                    new_tickers = sorted(desired - subscribed)
-                    if new_tickers:
+    stale_tickers = sorted(subscribed - desired)
+    if stale_tickers:
+        if ticker_sid is not None:
+            cmd = {
+                "id": msg_id,
+                "cmd": "update_subscription",
+                "params": {
+                    "sids": [ticker_sid],
+                    "market_tickers": stale_tickers,
+                    "action": "remove_markets",
+                },
+            }
+        else:
+            cmd = {
+                "id": msg_id,
+                "cmd": "unsubscribe",
+                "params": {"channels": ["ticker"], "market_tickers": stale_tickers},
+            }
+        await ws.send(json.dumps(cmd))
+        logger.info("Unsubscribed stale WS tickers: %s", stale_tickers)
+        subscribed.difference_update(stale_tickers)
+        msg_id += 1
+
+    return msg_id
+
+
+async def _process_ws_payload(
+    payload: dict[str, Any], ticker_sid: int | None
+) -> int | None:
+    msg_type = payload.get("type")
+    if msg_type == "error":
+        logger.warning("Kalshi WS error frame: %s", payload)
+        return ticker_sid
+
+    if msg_type == "subscribed":
+        msg = payload.get("msg", {})
+        if msg.get("channel") == "ticker" and msg.get("sid") is not None:
+            return int(msg["sid"])
+        return ticker_sid
+
+    if msg_type == "ticker":
+        msg = payload.get("msg", {})
+        ticker = msg.get("market_ticker")
+        if ticker:
+            prev = await asyncio.to_thread(db.get_kalshi_quote, ticker)
+            bid = _parse_dollars(msg.get("yes_bid_dollars"))
+            if bid is None and msg.get("yes_bid") is not None:
+                bid = float(msg["yes_bid"]) / 100.0
+            ask = _parse_dollars(msg.get("yes_ask_dollars"))
+            if ask is None and msg.get("yes_ask") is not None:
+                ask = float(msg["yes_ask"]) / 100.0
+            final_bid = bid if bid is not None else prev["bid"]
+            final_ask = ask if ask is not None else prev["ask"]
+            await asyncio.to_thread(
+                db.upsert_kalshi_snapshot,
+                ticker=ticker,
+                ask=final_ask,
+                bid=final_bid,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+            if kalshi_mod.TRADING_MODE == "paper":
+                await asyncio.to_thread(
+                    paper.try_fill_resting_paper_orders_for_quote,
+                    ticker,
+                    final_bid,  # type: ignore[arg-type]
+                    final_ask,  # type: ignore[arg-type]
+                )
+        return ticker_sid
+
+    if msg_type == "fill" and kalshi_mod.TRADING_MODE == "prod":
+        kalshi_client.invalidate_balance_cache()
+        msg = payload.get("msg", {})
+        order_id = msg.get("order_id")
+        rem_raw = (
+            msg.get("remaining_count_fp")
+            if msg.get("remaining_count_fp") is not None
+            else msg.get("remaining_count")
+        )
+        is_complete = bool(msg.get("is_filled"))
+        if rem_raw is not None:
+            try:
+                is_complete = is_complete or (float(rem_raw) <= 0.0)
+            except (TypeError, ValueError):
+                pass
+        if order_id and is_complete:
+            await asyncio.to_thread(db.mark_order_filled, str(order_id))
+            fill_ticker = str(msg.get("market_ticker") or msg.get("ticker") or "")
+            fill_side = str(msg.get("side") or "yes").upper()
+            fill_qty = (
+                msg.get("count_fp")
+                or msg.get("count")
+                or msg.get("filled_count")
+                or "?"
+            )
+            fill_price = (
+                msg.get("yes_price_dollars")
+                or msg.get("price_dollars")
+                or (
+                    f"{float(msg['yes_price']) / 100.0:.2f}"
+                    if msg.get("yes_price") is not None
+                    else "?"
+                )
+            )
+            await asyncio.to_thread(
+                alert_manager.notify_fill,
+                "prod",
+                str(order_id),
+                fill_ticker,
+                fill_side,
+                str(fill_price),
+                str(fill_qty),
+            )
+
+    return ticker_sid
+
+
+class StreamController:
+    """Manage the Kalshi WebSocket stream as an async task inside FastAPI lifespan."""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task | None = None
+
+    async def _ws_loop(self) -> None:
+        while True:
+            if not kalshi_client.configured:
+                await asyncio.sleep(10)
+                continue
+
+            headers = kalshi_client._headers("GET", "/trade-api/ws/v2")
+            try:
+                async with websockets.connect(
+                    WS_URL, additional_headers=headers, ping_interval=20
+                ) as ws:
+                    logger.info(
+                        "Connected to Kalshi WS (prod feed, mode=%s)",
+                        kalshi_mod.TRADING_MODE,
+                    )
+                    subscribed: set[str] = set()
+                    ticker_sid: int | None = None
+                    msg_id = 1
+
+                    if kalshi_mod.TRADING_MODE == "prod":
                         await ws.send(
                             json.dumps(
                                 {
                                     "id": msg_id,
                                     "cmd": "subscribe",
-                                    "params": {
-                                        "channels": ["ticker"],
-                                        "market_tickers": new_tickers,
-                                    },
+                                    "params": {"channels": ["fill"]},
                                 }
                             )
                         )
                         msg_id += 1
-                        subscribed.update(new_tickers)
 
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
-                    except TimeoutError:
-                        continue
+                    while True:
+                        desired = set(await asyncio.to_thread(_watched_tickers))
+                        msg_id = await _sync_ws_subscriptions(
+                            ws, subscribed, desired, ticker_sid, msg_id
+                        )
 
-                    payload = json.loads(raw)
-                    if payload.get("type") == "ticker":
-                        msg = payload.get("msg", {})
-                        ticker = msg.get("market_ticker")
-                        if ticker:
-                            bid = _parse_dollars(msg.get("yes_bid_dollars"))
-                            if bid is None and msg.get("yes_bid") is not None:
-                                bid = float(msg["yes_bid"]) / 100.0
-                            ask = _parse_dollars(msg.get("yes_ask_dollars"))
-                            if ask is None and msg.get("yes_ask") is not None:
-                                ask = float(msg["yes_ask"]) / 100.0
-                            db.upsert_kalshi_snapshot(
-                                ticker=ticker,
-                                ask=ask,
-                                bid=bid,
-                                updated_at=datetime.now(UTC).isoformat(),
-                            )
-        except Exception:
-            await asyncio.sleep(5)
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        except TimeoutError:
+                            continue
+
+                        payload = json.loads(raw)
+                        ticker_sid = await _process_ws_payload(payload, ticker_sid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Kalshi WS disconnected (%s); reconnecting in 5s", exc)
+                await asyncio.sleep(5)
+
+    def start(self) -> None:
+        disable_stream = os.getenv(
+            "SPREAD_DISABLE_STREAM",
+            "true" if settings.disable_stream else "false",
+        ).lower() in ("1", "true", "yes")
+        if disable_stream:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._ws_loop(), name="kalshi-ws-stream")
+
+    async def stop(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+
+stream_controller = StreamController()
 
 
 def start_background_stream() -> None:
-    def _runner() -> None:
-        time.sleep(1)
-        asyncio.run(_ws_loop())
-
-    t = threading.Thread(target=_runner, name="kalshi-ws-stream", daemon=True)
-    t.start()
+    stream_controller.start()

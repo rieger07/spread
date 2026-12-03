@@ -1,0 +1,26 @@
+# Configures GitHub auto-generated release notes (`gh release create --generate-notes`).
+changelog:
+  exclude:
+    labels:
+      - ignore-release
+      - duplicate
+  categories:
+    - title: Features
+      labels:
+        - feature
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Guardrails
+      labels:
+        - security
+    - title: CI, Ops & Dependencies
+      labels:
+        - ci
+        - ops
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

@@ -17,8 +17,8 @@
             <div>
                 <div class="flex flex-wrap items-center gap-1.5">
                     <span
-                        class="font-mono px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800' if o.action == 'BUY' else 'bg-amber-950 text-amber-300 border border-amber-800' }}">
-                        {{ o.action }} YES
+                        class="font-mono px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-rose-950 text-rose-300 border border-rose-800' if o.outcome_side == 'NO' and o.action == 'BUY' else ('bg-emerald-950 text-emerald-300 border border-emerald-800' if o.action == 'BUY' else 'bg-amber-950 text-amber-300 border border-amber-800') }}">
+                        {{ o.action }} {{ o.outcome_side or 'YES' }}
                     </span>
                     {% if o.market_label %}
                     <span class="font-semibold text-sm text-zinc-100">{{ o.market_label }}</span>
@@ -46,6 +46,8 @@
             <form hx-post="/orders/{{ o.id }}/amend" hx-target="#open-orders" class="flex items-center gap-1.5">
                 <input type="hidden" name="ticker" value="{{ o.ticker }}" />
                 <input type="hidden" name="side" value="{{ o.book_side }}" />
+                <input type="hidden" name="outcome_side" value="{{ o.outcome_side or 'YES' }}" />
+                <input type="hidden" name="action" value="{{ o.action or 'BUY' }}" />
                 <input type="hidden" name="client_order_id" value="{{ o.client_order_id or '' }}" />
                 <label class="text-zinc-400">$</label>
                 <input type="number" name="price" step="0.01" min="0.01" max="0.99" value="{{ o.price }}"

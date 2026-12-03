@@ -1,3 +1,15 @@
+{% if oob_quota is defined and oob_quota %}
+{% with quota=oob_quota, oob=true %}
+{% include "partials/quota_badge.html" %}
+{% endwith %}
+{% endif %}
+
+{% if scan_summary %}
+<div class="mb-3 px-3 py-2 rounded-lg bg-zinc-900/70 border border-zinc-800 text-[11px] font-mono text-zinc-300">
+    {{ scan_summary }}
+</div>
+{% endif %}
+
 {% if not edges %}
 <div class="text-center py-12 bg-zinc-900/50 border border-zinc-800 rounded-xl text-zinc-400 text-sm">
     {% if edge_view == 'dismissed' %}
@@ -9,13 +21,21 @@
 </div>
 {% else %}
 {% for e in edges %}
+{% set card_id = e.card_dom_id or (e.kalshi_ticker ~ '-' ~ (e.side or 'YES')) %}
+{% set side_label = e.side or 'YES' %}
 {% set raw_maker = (e.kalshi_ask - 0.01)|round(2) %}
 {% set maker_price = raw_maker if raw_maker > 0.01 else 0.01 %}
 {% set maker_edge = (e.fair_prob - maker_price) * 100 %}
 {% set taker_edge = e.net_edge * 100 %}
-<div id="card-{{ e.kalshi_ticker }}" data-ask="{{ '%.2f'|format(e.kalshi_ask) }}"
+<div id="card-{{ card_id }}" data-ticker="{{ e.kalshi_ticker }}" data-side="{{ side_label }}"
+    data-bid="{{ '%.2f'|format(e.kalshi_bid) if e.kalshi_bid is not none else '' }}"
+    data-ask="{{ '%.2f'|format(e.kalshi_ask) }}"
     data-fair="{{ '%.4f'|format(e.fair_prob) }}" data-taker-edge="{{ '%+.1f'|format(taker_edge) }}"
     data-maker-price="{{ '%.2f'|format(maker_price) }}" data-maker-edge="{{ '%+.1f'|format(maker_edge) }}"
+    data-maker-kelly="{{ e.maker_kelly_stake or max_order }}"
+    data-taker-kelly="{{ e.taker_kelly_stake or max_order }}"
+    data-maker-ev="{{ e.maker_kelly_ev or '' }}"
+    data-taker-ev="{{ e.taker_kelly_ev or '' }}"
     class="bg-zinc-900 border {{ 'border-zinc-800/80 opacity-90' if edge_view == 'dismissed' else 'border-zinc-800' }} rounded-xl p-4">
     <div class="flex items-start justify-between gap-2">
         <div>
@@ -45,7 +65,12 @@
                     {{ e.event_rel_display }}
                 </span>
             </div>
-            <h2 class="text-base font-semibold mt-1.5">{{ e.team }} <span class="text-zinc-400 font-normal">YES</span>
+            <h2 class="text-base font-semibold mt-1.5 flex items-center gap-2">
+                <span>{{ e.team }}</span>
+                <span
+                    class="font-mono text-[11px] px-1.5 py-0.5 rounded {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800/70' if side_label == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800/70' }}">
+                    BUY {{ side_label }}
+                </span>
             </h2>
         </div>
         <div class="text-right">
@@ -59,19 +84,30 @@
 
     <div class="grid grid-cols-3 gap-2 my-3 text-xs bg-zinc-950/60 rounded-lg p-2.5 font-mono">
         <div>
-            <span data-price-label class="text-zinc-500 block">Maker Bid (Ask {{ "%.0f"|format(e.kalshi_ask * 100)
-                }}¢)</span>
+            <span data-price-label class="text-zinc-500 block">
+                Maker Bid ({{ "%.0f"|format(e.kalshi_bid * 100) ~ "¢" if e.kalshi_bid is not none else "—" }} / {{
+                "%.0f"|format(e.kalshi_ask * 100) }}¢)
+            </span>
             <span data-price-val class="text-zinc-100">{{ "%.0f"|format(maker_price * 100) }}¢</span>
         </div>
         <div><span class="text-zinc-500 block">Fair Prob</span>{{ "%.1f"|format(e.fair_prob * 100) }}%</div>
-        <div><span class="text-zinc-500 block">Source</span>{{ e.book_source }}</div>
+        <div>
+            <span class="text-zinc-500 block">Kelly Size</span>
+            <span data-kelly-val class="text-zinc-100">
+                {{ ('$' ~ e.maker_kelly_stake) if (e.maker_kelly_stake and (e.maker_kelly_stake|float) > 0) else 'Pass ($0.00)' }}
+            </span>
+            <span data-ev-val class="text-[10px] text-emerald-400 block">
+                {{ ('EV $' ~ e.maker_kelly_ev) if e.maker_kelly_ev else e.book_source }}
+            </span>
+        </div>
     </div>
 
+    <div class="text-[10px] font-mono text-zinc-500 mb-2">Source: {{ e.book_source }}</div>
+
     <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <form hx-post="/edges/{{ e.kalshi_ticker }}/bet" hx-target="#card-{{ e.kalshi_ticker }}" hx-swap="outerHTML"
-            class="flex flex-wrap items-center gap-2 flex-1">
-            <input type="hidden" name="price" value="{{ e.kalshi_ask }}" />
-            <input type="hidden" name="fair_prob" value="{{ e.fair_prob }}" />
+        <form hx-post="/edges/{{ e.kalshi_ticker }}/bet" hx-target="#card-{{ card_id }}" hx-swap="outerHTML"
+            data-confirm-trade="true" class="flex flex-wrap items-center gap-2 flex-1">
+            <input type="hidden" name="side" value="{{ side_label }}" />
             <select name="strategy_name" onchange="updateEdgeCard(this)"
                 class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono">
                 {% for key, s in strategies.items() %}
@@ -81,7 +117,7 @@
             </select>
             <div class="flex items-center gap-1">
                 <label class="text-xs text-zinc-400">$</label>
-                <input type="number" name="stake" step="0.50" min="1.00" max="{{ max_order }}" value="{{ max_order }}"
+                <input type="number" name="stake" step="0.01" min="0.50" max="{{ max_order }}" value="{{ e.default_stake or max_order }}"
                     class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
             </div>
             <button type="submit"
@@ -89,44 +125,29 @@
                 Place Limit
             </button>
         </form>
+        <button type="button"
+            hx-get="/edges/{{ e.kalshi_ticker }}/book?side={{ side_label }}"
+            hx-target="#book-{{ card_id }}" hx-swap="innerHTML"
+            class="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-xs font-mono">
+            Book Depth
+        </button>
         {% if edge_view == 'dismissed' %}
-        <button hx-post="/edges/{{ e.kalshi_ticker }}/restore" hx-target="#card-{{ e.kalshi_ticker }}"
-            hx-swap="outerHTML"
+        <button hx-post="/edges/{{ e.kalshi_ticker }}/restore"
+            hx-vals='{"side": "{{ side_label }}", "edge_view": "{{ edge_view or "open" }}"}'
+            hx-target="#card-{{ card_id }}" hx-swap="outerHTML"
             class="px-3 py-1.5 rounded-lg bg-indigo-950 hover:bg-indigo-900 text-indigo-200 border border-indigo-800 text-xs">
             Restore
         </button>
         {% else %}
-        <button hx-post="/edges/{{ e.kalshi_ticker }}/dismiss" hx-target="#card-{{ e.kalshi_ticker }}"
-            hx-swap="outerHTML" class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs">
+        <button hx-post="/edges/{{ e.kalshi_ticker }}/dismiss"
+            hx-vals='{"side": "{{ side_label }}", "edge_view": "{{ edge_view or "open" }}"}'
+            hx-target="#card-{{ card_id }}" hx-swap="outerHTML"
+            class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs">
             Dismiss
         </button>
         {% endif %}
     </div>
+    <div id="book-{{ card_id }}"></div>
 </div>
 {% endfor %}
-
-<script>
-    function updateEdgeCard(selectEl) {
-        const card = selectEl.closest("[id^='card-']");
-        if (!card) return;
-        const opt = selectEl.options[selectEl.selectedIndex];
-        const isMaker = opt && opt.dataset.isMaker === "true";
-
-        const edgeValEl = card.querySelector("[data-edge-val]");
-        const edgeLabelEl = card.querySelector("[data-edge-label]");
-        const priceLabelEl = card.querySelector("[data-price-label]");
-        const priceValEl = card.querySelector("[data-price-val]");
-
-        const askCents = Math.round(parseFloat(card.dataset.ask) * 100);
-        const makerCents = Math.round(parseFloat(card.dataset.makerPrice) * 100);
-        const edgeStr = isMaker ? card.dataset.makerEdge : card.dataset.takerEdge;
-        const edgeNum = parseFloat(edgeStr);
-
-        edgeValEl.textContent = edgeStr + "%";
-        edgeValEl.className = (edgeNum >= 0 ? "text-emerald-400" : "text-zinc-400") + " font-mono font-bold text-lg";
-        edgeLabelEl.textContent = isMaker ? "Maker Net Edge" : "Taker Net Edge";
-        priceLabelEl.textContent = isMaker ? `Maker Bid (Ask ${askCents}¢)` : "Kalshi Ask";
-        priceValEl.textContent = (isMaker ? makerCents : askCents) + "¢";
-    }
-</script>
 {% endif %}

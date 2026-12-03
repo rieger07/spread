@@ -1,0 +1,177 @@
+<div id="history-panel" class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+            <h2 class="text-xs font-mono uppercase tracking-wider text-zinc-400">Performance &amp; Journal</h2>
+            <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300">{{ mode }}</span>
+        </div>
+        <div class="flex items-center gap-2">
+            <button type="button" hx-post="/history/sync" hx-target="#history-panel" hx-swap="outerHTML"
+                class="px-2.5 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 text-sky-200 border border-sky-800 text-[11px] font-mono">
+                Sync CLV / Settlements
+            </button>
+            <a href="/history/export.csv?sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;status={{ filters.status }}"
+                class="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[11px] font-mono">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    {% if flash %}
+    <div class="p-2.5 rounded-lg text-xs border {{ 'bg-emerald-950/60 border-emerald-700 text-emerald-200' if flash_ok else 'bg-red-950/60 border-red-700 text-red-200' }}">
+        {{ flash }}
+    </div>
+    {% endif %}
+
+    <!-- KPI Summary -->
+    <div class="grid grid-cols-5 gap-2 text-xs font-mono">
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">Realized</div>
+            <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if analytics.realized_pnl_positive else 'text-rose-400' }}">
+                ${{ analytics.realized_pnl }}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">ROI</div>
+            <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if (analytics.roi_pct or 0) >= 0 else 'text-rose-400' }}">
+                {{ "%+.1f%%"|format(analytics.roi_pct) if analytics.roi_pct is not none else "—" }}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">W-L ({{ analytics.total_trades }})</div>
+            <div class="text-sm font-bold mt-0.5 text-zinc-200">
+                {{ analytics.wins }}-{{ analytics.losses }}
+                {% if analytics.win_rate_pct is not none %}
+                <span class="text-[10px] font-normal text-zinc-400">({{ "%.0f"|format(analytics.win_rate_pct) }}%)</span>
+                {% endif %}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">Avg CLV</div>
+            <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if (analytics.avg_clv_pct or 0) >= 0 else 'text-rose-400' }}">
+                {{ "%+.2f%%"|format(analytics.avg_clv_pct) if analytics.avg_clv_pct is not none else "—" }}
+            </div>
+            <div class="text-[10px] text-zinc-500">{{ analytics.pregame_clv_count }} pre-game</div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">Fees Paid</div>
+            <div class="text-sm font-bold mt-0.5 text-zinc-300">${{ analytics.total_fees }}</div>
+            <div class="text-[10px] text-zinc-500">${{ analytics.total_staked }} staked</div>
+        </div>
+    </div>
+
+    <!-- Equity Curve -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Cumulative Realized P&amp;L Curve</div>
+        {{ equity_svg | safe }}
+    </div>
+
+    <!-- Breakdown Cards -->
+    <div class="grid grid-cols-2 gap-3 text-xs font-mono">
+        {% for section_title, groups in [("By Sport", analytics.by_sport), ("By Market", analytics.by_market_type), ("By Strategy", analytics.by_strategy), ("By Side", analytics.by_side)] %}
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">{{ section_title }}</div>
+            {% if not groups %}
+            <div class="text-zinc-500 text-[11px]">No settled trades</div>
+            {% else %}
+            <div class="space-y-1.5">
+                {% for g in groups %}
+                <div class="flex items-center justify-between text-[11px]">
+                    <span class="text-zinc-200">{{ g.label }} <span class="text-zinc-500">({{ g.wins }}-{{ g.losses }})</span></span>
+                    <span class="{{ 'text-emerald-400' if g.pnl_positive else 'text-rose-400' }}">
+                        ${{ g.pnl }}
+                        {% if g.avg_clv_pct is not none %}
+                        <span class="text-zinc-400">· CLV {{ "%+.1f%%"|format(g.avg_clv_pct) }}</span>
+                        {% endif %}
+                    </span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+
+    <!-- Filters -->
+    <form hx-get="/history" hx-target="#history-panel" hx-swap="outerHTML"
+        class="bg-zinc-900/60 border border-zinc-800 rounded-xl p-2.5 flex flex-wrap items-center gap-2 text-xs font-mono">
+        <select name="sport" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
+            <option value="">All Sports</option>
+            {% for sp in sport_options %}
+            <option value="{{ sp }}" {{ 'selected' if filters.sport == sp else '' }}>{{ sp }}</option>
+            {% endfor %}
+        </select>
+        <select name="market_type" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
+            <option value="">All Markets</option>
+            {% for mt in market_options %}
+            <option value="{{ mt }}" {{ 'selected' if filters.market_type == mt else '' }}>{{ mt }}</option>
+            {% endfor %}
+        </select>
+        <select name="strategy" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
+            <option value="">All Strategies</option>
+            {% for st in strategy_options %}
+            <option value="{{ st }}" {{ 'selected' if filters.strategy == st else '' }}>{{ st }}</option>
+            {% endfor %}
+        </select>
+        <select name="status" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
+            <option value="">All Statuses</option>
+            {% for sname in ["resting", "open", "filled", "closed", "settled", "canceled"] %}
+            <option value="{{ sname }}" {{ 'selected' if filters.status == sname else '' }}>{{ sname }}</option>
+            {% endfor %}
+        </select>
+        <button type="submit" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs">Filter</button>
+    </form>
+
+    <!-- Trade Journal -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl overflow-x-auto">
+        {% if not trades %}
+        <div class="p-4 text-xs text-zinc-400">No trades match current filters.</div>
+        {% else %}
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2.5">Trade</th>
+                    <th class="p-2.5">Side / Strat</th>
+                    <th class="p-2.5">Entry / Close</th>
+                    <th class="p-2.5">CLV</th>
+                    <th class="p-2.5 text-right">Status / P&amp;L</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for t in trades %}
+                <tr>
+                    <td class="p-2.5">
+                        <div class="text-zinc-200">{{ t.ticker }}</div>
+                        <div class="text-[10px] text-zinc-500">{{ t.sport or '—' }} {{ t.market_type or '' }} · {{ t.matchup or t.created_at[:10] }}</div>
+                    </td>
+                    <td class="p-2.5 whitespace-nowrap">
+                        <span class="{{ 'text-emerald-300' if t.side == 'YES' else 'text-rose-300' }}">{{ t.side }}</span>
+                        <span class="text-zinc-400">· {{ t.contracts }}x</span>
+                        <div class="text-[10px] text-zinc-500">{{ t.strategy }}</div>
+                    </td>
+                    <td class="p-2.5 whitespace-nowrap">
+                        <div class="text-zinc-200">${{ t.price }} (${{ t.cost }})</div>
+                        <div class="text-[10px] text-zinc-500">
+                            Close: {{ '$' ~ t.closing_price if t.closing_price else '—' }}
+                            {% if t.clv_is_pregame %}(pre){% endif %}
+                        </div>
+                    </td>
+                    <td class="p-2.5 whitespace-nowrap">
+                        {% if t.clv_pct is not none %}
+                        <span class="{{ 'text-emerald-400' if t.clv_pct >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(t.clv_pct) }}</span>
+                        {% else %}
+                        <span class="text-zinc-500">—</span>
+                        {% endif %}
+                    </td>
+                    <td class="p-2.5 text-right whitespace-nowrap">
+                        <div class="text-zinc-300">{{ t.status }}{% if t.settlement_result %} ({{ t.settlement_result }}){% endif %}</div>
+                        {% if t.pnl %}
+                        <div class="font-semibold {{ 'text-emerald-400' if t.pnl_positive else 'text-rose-400' }}">${{ t.pnl }}</div>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+</div>

@@ -1,0 +1,22 @@
+[Unit]
+Description=Spread Kalshi Edge Scanner & Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spread
+Group=spread
+WorkingDirectory=/opt/spread
+EnvironmentFile=/opt/spread/.env
+# IMPORTANT: keep workers=1; SQLite WAL + WebSocket stream + paper/watcher controllers assume a single process.
+ExecStart=/opt/spread/.venv/bin/uvicorn spread.app:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/spread
+
+[Install]
+WantedBy=multi-user.target

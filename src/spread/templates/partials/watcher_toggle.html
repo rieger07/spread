@@ -1,0 +1,5 @@
+<button id="watcher-toggle-btn" type="button" hx-post="/watcher/toggle" hx-swap="outerHTML"
+    title="Background Kalshi trigger watcher (disabled by default to protect Odds API quota)"
+    class="text-[11px] font-mono px-2 py-0.5 rounded border transition {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-700/80' if watcher.enabled else 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200' }}">
+    Watcher: {{ 'ON' if watcher.enabled else 'OFF' }}
+</button>

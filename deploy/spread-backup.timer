@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Hot Online SQLite Backup for Spread
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+Unit=spread-backup.service
+
+[Install]
+WantedBy=timers.target

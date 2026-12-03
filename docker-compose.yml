@@ -1,0 +1,36 @@
+services:
+  spread:
+    build: .
+    container_name: spread-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPREAD_HOST: 0.0.0.0
+      SPREAD_PORT: 8000
+      SPREAD_DB_PATH: /data/spread.db
+      SPREAD_BACKUP_DIR: /data/backups
+    volumes:
+      - spread_data:/data
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: spread-caddy
+    restart: unless-stopped
+    depends_on:
+      - spread
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    # Note: In Docker Compose, update upstream in deploy/Caddyfile from 127.0.0.1:8000 to spread:8000.
+
+volumes:
+  spread_data:
+  caddy_data:
+  caddy_config:

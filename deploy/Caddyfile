@@ -1,0 +1,35 @@
+# Production Caddyfile for single-owner Spread deployment.
+# Replace spread.example.com with your domain name; Caddy provisions TLS automatically.
+
+spread.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "same-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        -Server
+    }
+
+    # Optional: enable Caddy rate-limit plugin (caddy-ratelimit) if compiled in:
+    # rate_limit {
+    #     zone login_zone {
+    #         match {
+    #             path /login
+    #             method POST
+    #         }
+    #         key {remote_host}
+    #         events 10
+    #         window 1m
+    #     }
+    # }
+
+    # Single-worker uvicorn upstream (127.0.0.1:8000 for systemd, spread:8000 for Docker Compose)
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+    }
+}

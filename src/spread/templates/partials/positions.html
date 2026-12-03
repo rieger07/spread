@@ -1,3 +1,33 @@
+{% if is_paper and paper_stats %}
+<div class="mb-3 p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+    <div class="flex flex-wrap items-center gap-3">
+        <div>
+            <span class="text-zinc-500">Realized:</span>
+            <strong class="{{ 'text-emerald-400' if paper_stats.realized_pnl_positive else 'text-rose-400' }}">${{ paper_stats.realized_pnl }}</strong>
+        </div>
+        <div>
+            <span class="text-zinc-500">W-L:</span>
+            <strong class="text-zinc-200">{{ paper_stats.wins }}-{{ paper_stats.losses }}</strong>
+            {% if paper_stats.win_rate_pct is not none %}
+            <span class="text-zinc-400">({{ "%.1f"|format(paper_stats.win_rate_pct) }}%)</span>
+            {% endif %}
+        </div>
+        <div>
+            <span class="text-zinc-500">Avg CLV:</span>
+            {% if paper_stats.avg_clv_pct is not none %}
+            <strong class="{{ 'text-emerald-400' if paper_stats.avg_clv_pct >= 0 else 'text-rose-400' }}">{{ "%+.2f"|format(paper_stats.avg_clv_pct) }}%</strong>
+            {% else %}
+            <span class="text-zinc-400">—</span>
+            {% endif %}
+        </div>
+    </div>
+    <button type="button" hx-post="/paper/sync" hx-target="#active-positions"
+        class="px-2.5 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 text-sky-200 border border-sky-800 text-[11px]">
+        Sync Fills / Settle
+    </button>
+</div>
+{% endif %}
+
 {% if flash %}
 <div
     class="mb-3 p-2.5 rounded-lg text-xs border {{ 'bg-emerald-950/60 border-emerald-700 text-emerald-200' if flash_ok else 'bg-red-950/60 border-red-700 text-red-200' }}">
@@ -49,6 +79,7 @@
         </div>
 
         <form hx-post="/positions/{{ p.ticker }}/close" hx-target="#active-positions"
+            data-confirm-trade="true" data-ticker="{{ p.ticker }}" data-side="{{ p.side }}"
             class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
             <input type="hidden" name="side" value="{{ p.side }}" />
             <div class="flex items-center gap-2">

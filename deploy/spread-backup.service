@@ -1,0 +1,13 @@
+[Unit]
+Description=Spread Hot Online SQLite Backup
+After=spread.service
+
+[Service]
+Type=oneshot
+User=spread
+Group=spread
+WorkingDirectory=/opt/spread
+EnvironmentFile=/opt/spread/.env
+ExecStart=/opt/spread/.venv/bin/python -m spread.backup
+NoNewPrivileges=true
+PrivateTmp=true

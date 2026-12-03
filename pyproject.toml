@@ -1,7 +1,7 @@
 [project]
 name = "spread"
 version = "0.1.0"
-description = "Add your description here"
+description = "Kalshi vs. sharp sportsbook edge scanner, paper simulator, and guarded execution dashboard."
 authors = [
     { name = "Steve Rieger", email = "rieger07@gmail.com" }
 ]
@@ -20,6 +20,34 @@ dependencies = [
 [project.scripts]
 spread = "spread:main"
 
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["spread"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

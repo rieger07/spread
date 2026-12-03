@@ -1,0 +1,46 @@
+<div class="mt-2.5 p-2.5 rounded-lg bg-zinc-950/60 border border-zinc-800 text-[11px] font-mono">
+    {% if error %}
+    <div class="text-rose-300">{{ error }}</div>
+    {% else %}
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <span class="text-zinc-400">
+            {{ side }} Depth · Top Ask Qty:
+            <strong class="{{ 'text-amber-300' if top_ask_contracts < 5 else 'text-emerald-300' }}">{{ top_ask_contracts }}</strong>
+            · Top-3 Ask Liq: <strong class="text-zinc-200">${{ ask_depth_dollars }}</strong>
+        </span>
+        <span class="text-[10px] text-zinc-500">{{ ticker }}</span>
+    </div>
+    <div class="grid grid-cols-2 gap-3">
+        <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Resting {{ side }} Bids</div>
+            {% if not bids %}
+            <div class="text-zinc-500">None</div>
+            {% else %}
+            <div class="space-y-1">
+                {% for lvl in bids %}
+                <div class="flex items-center justify-between text-emerald-300">
+                    <span>{{ lvl.price_cents }}¢</span>
+                    <span class="text-zinc-300">{{ lvl.contracts }}x (${{ lvl.dollars }})</span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+        <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Available {{ side }} Asks</div>
+            {% if not asks %}
+            <div class="text-zinc-500">None</div>
+            {% else %}
+            <div class="space-y-1">
+                {% for lvl in asks %}
+                <div class="flex items-center justify-between text-amber-300">
+                    <span>{{ lvl.price_cents }}¢</span>
+                    <span class="text-zinc-300">{{ lvl.contracts }}x (${{ lvl.dollars }})</span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+</div>

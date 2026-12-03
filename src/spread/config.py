@@ -1,0 +1,519 @@
+"""Centralized configuration, validation, and structured logging for Spread."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BOOKMAKERS = (
+    "pinnacle,circa,lowvig,betonlineag,fanduel,draftkings,betmgm,caesars"
+)
+
+# Kalshi splits authenticated order-routing hosts from public/elections market-data hosts.
+DEFAULT_KALSHI_TRADING_API_BASE = "https://external-api.kalshi.com/trade-api/v2"
+DEFAULT_KALSHI_PUBLIC_API_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+DEFAULT_KALSHI_WS_URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
+DEFAULT_KALSHI_WEB_URL = "https://kalshi.com"
+DEFAULT_ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports"
+
+VALID_LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
+VALID_ALERT_PROVIDERS = {"", "ntfy", "discord", "telegram", "webhook"}
+
+
+def resolve_trading_mode(raw: str | None) -> str:
+    """Normalize and validate TRADING_MODE ('paper' or 'prod')."""
+    if raw is None or not raw.strip():
+        return "paper"
+    val = raw.strip().lower()
+    if val in ("prod", "paper"):
+        return val
+    if val == "demo":
+        logger.warning(
+            "TRADING_MODE='demo' is deprecated; defaulting to 'paper' against live prod feeds."
+        )
+        return "paper"
+    raise ValueError(f"Unsupported TRADING_MODE: {raw!r}; expected 'paper' or 'prod'")
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean setting value: {raw!r}")
+
+
+def _parse_decimal(
+    raw: str | None,
+    name: str,
+    default: str,
+    *,
+    min_value: Decimal | None = None,
+    strictly_positive: bool = False,
+) -> Decimal:
+    text = (raw if raw is not None and raw.strip() else default).strip()
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid decimal for {name}: {text!r}") from exc
+    if strictly_positive and value <= 0:
+        raise ValueError(f"{name} must be > 0 (got {value})")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {value})")
+    return value
+
+
+def _parse_int(
+    raw: str | None,
+    name: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    text = (raw if raw is not None and raw.strip() else str(default)).strip()
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {text!r}") from exc
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {value})")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value} (got {value})")
+    return value
+
+
+def _parse_float(
+    raw: str | None,
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    text = (raw if raw is not None and raw.strip() else str(default)).strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid float for {name}: {text!r}") from exc
+    if strictly_positive and value <= 0:
+        raise ValueError(f"{name} must be > 0 (got {value})")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {value})")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value} (got {value})")
+    return value
+
+
+def _normalize_url(raw: str | None, default: str, name: str) -> str:
+    value = (raw if raw is not None and raw.strip() else default).strip().rstrip("/")
+    if not (
+        value.startswith("https://")
+        or value.startswith("http://")
+        or value.startswith("wss://")
+        or value.startswith("ws://")
+    ):
+        raise ValueError(f"{name} must be a valid http(s) or ws(s) URL (got {value!r})")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Validated application settings loaded from environment variables."""
+
+    trading_mode: str
+    db_path: Path
+    paper_starting_cash: Decimal
+
+    max_order_dollars: Decimal
+    max_daily_spend_dollars: Decimal
+    min_cash_reserve_dollars: Decimal
+    prevent_duplicate_ticker: bool
+
+    kalshi_api_key_id: str
+    kalshi_private_key_path: str
+    kalshi_trading_api_base: str
+    kalshi_public_api_base: str
+    kalshi_ws_url: str
+    kalshi_web_url: str
+    kalshi_balance_cache_ttl: float
+    kalshi_meta_cache_ttl: float
+    disable_stream: bool
+
+    odds_api_key: str
+    odds_api_base: str
+    odds_bookmakers: str
+    odds_regions: str
+    odds_markets: str
+    odds_monthly_budget: int
+    odds_daily_max_credits: int
+
+    watcher_enabled: bool
+    watcher_interval_seconds: int
+    watcher_min_edge: float
+    paper_poll_seconds: int
+
+    host: str
+    port: int
+    log_level: str
+
+    backup_dir: Path
+    backup_retain: int
+
+    alerts_enabled: bool
+    alert_provider: str
+    alert_url: str
+    alert_telegram_token: str
+    alert_telegram_chat_id: str
+    alert_min_edge: float
+    alert_cooldown_minutes: int
+    alert_rearm_delta: float
+
+    kelly_fraction: float
+    enforce_taker_depth: bool
+
+    def validate_startup(self) -> list[str]:
+        """Run startup consistency checks.
+
+        Raises ValueError on unsafe production configurations and returns
+        non-fatal advisory warning strings for operators.
+        """
+        warnings: list[str] = []
+
+        if self.trading_mode == "prod":
+            if not self.kalshi_api_key_id or not self.kalshi_private_key_path:
+                raise ValueError(
+                    "TRADING_MODE='prod' requires both KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY_PATH"
+                )
+            key_path = Path(self.kalshi_private_key_path)
+            if not key_path.is_file():
+                raise ValueError(
+                    f"KALSHI_PRIVATE_KEY_PATH does not exist: {self.kalshi_private_key_path}"
+                )
+            warnings.append(
+                "Running in TRADING_MODE=prod (real money). Guardrails active."
+            )
+
+        if not self.odds_api_key:
+            msg = "THE_ODDS_API_KEY is not set; manual/watcher Odds API scans will fail."
+            warnings.append(msg)
+
+        if self.odds_daily_max_credits > self.odds_monthly_budget:
+            warnings.append(
+                f"ODDS_DAILY_MAX_CREDITS ({self.odds_daily_max_credits}) exceeds ODDS_MONTHLY_BUDGET ({self.odds_monthly_budget})."
+            )
+
+        if self.max_order_dollars > self.max_daily_spend_dollars:
+            warnings.append(
+                f"MAX_ORDER_DOLLARS ({self.max_order_dollars}) exceeds MAX_DAILY_SPEND_DOLLARS ({self.max_daily_spend_dollars})."
+            )
+
+        if self.alerts_enabled:
+            if not self.alert_provider:
+                warnings.append(
+                    "SPREAD_ALERTS_ENABLED=true but SPREAD_ALERT_PROVIDER is empty; alerts will not be sent."
+                )
+            elif self.alert_provider == "telegram":
+                if not self.alert_telegram_token or not self.alert_telegram_chat_id:
+                    warnings.append(
+                        "SPREAD_ALERT_PROVIDER=telegram requires SPREAD_TELEGRAM_BOT_TOKEN and SPREAD_TELEGRAM_CHAT_ID."
+                    )
+            elif not self.alert_url:
+                warnings.append(
+                    f"SPREAD_ALERT_PROVIDER={self.alert_provider} requires SPREAD_ALERT_URL."
+                )
+
+        return warnings
+
+
+def load_settings(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_env_file: bool = True,
+) -> Settings:
+    """Load and validate application settings from environment variables."""
+    if env is None:
+        if load_env_file:
+            load_dotenv(override=False)
+        source: Mapping[str, str] = os.environ
+    else:
+        source = env
+
+    trading_mode = resolve_trading_mode(source.get("TRADING_MODE"))
+    db_path = Path((source.get("SPREAD_DB_PATH") or "spread.db").strip())
+    paper_starting_cash = _parse_decimal(
+        source.get("PAPER_STARTING_CASH"),
+        "PAPER_STARTING_CASH",
+        "30.00",
+        min_value=Decimal("0"),
+    )
+
+    max_order_dollars = _parse_decimal(
+        source.get("MAX_ORDER_DOLLARS"),
+        "MAX_ORDER_DOLLARS",
+        "5.00",
+        strictly_positive=True,
+    )
+    max_daily_spend_dollars = _parse_decimal(
+        source.get("MAX_DAILY_SPEND_DOLLARS"),
+        "MAX_DAILY_SPEND_DOLLARS",
+        "15.00",
+        strictly_positive=True,
+    )
+    min_cash_reserve_dollars = _parse_decimal(
+        source.get("MIN_CASH_RESERVE_DOLLARS"),
+        "MIN_CASH_RESERVE_DOLLARS",
+        "10.00",
+        min_value=Decimal("0"),
+    )
+    prevent_duplicate_ticker = _parse_bool(
+        source.get("PREVENT_DUPLICATE_TICKER"),
+        True,
+    )
+
+    kalshi_api_key_id = (source.get("KALSHI_API_KEY_ID") or "").strip()
+    kalshi_private_key_path = (source.get("KALSHI_PRIVATE_KEY_PATH") or "").strip()
+    kalshi_trading_api_base = _normalize_url(
+        source.get("KALSHI_API_BASE"),
+        DEFAULT_KALSHI_TRADING_API_BASE,
+        "KALSHI_API_BASE",
+    )
+    kalshi_public_api_base = _normalize_url(
+        source.get("KALSHI_PUBLIC_API_BASE"),
+        DEFAULT_KALSHI_PUBLIC_API_BASE,
+        "KALSHI_PUBLIC_API_BASE",
+    )
+    kalshi_ws_url = _normalize_url(
+        source.get("KALSHI_WS_URL"),
+        DEFAULT_KALSHI_WS_URL,
+        "KALSHI_WS_URL",
+    )
+    kalshi_web_url = _normalize_url(
+        source.get("KALSHI_WEB_URL"),
+        DEFAULT_KALSHI_WEB_URL,
+        "KALSHI_WEB_URL",
+    )
+    kalshi_balance_cache_ttl = _parse_float(
+        source.get("KALSHI_BALANCE_CACHE_TTL"),
+        "KALSHI_BALANCE_CACHE_TTL",
+        8.0,
+        min_value=0.0,
+    )
+    kalshi_meta_cache_ttl = _parse_float(
+        source.get("KALSHI_META_CACHE_TTL"),
+        "KALSHI_META_CACHE_TTL",
+        300.0,
+        min_value=0.0,
+    )
+    disable_stream = _parse_bool(source.get("SPREAD_DISABLE_STREAM"), False)
+
+    odds_api_key = (source.get("THE_ODDS_API_KEY") or "").strip()
+    odds_api_base = _normalize_url(
+        source.get("ODDS_API_BASE"),
+        DEFAULT_ODDS_API_BASE,
+        "ODDS_API_BASE",
+    )
+    odds_bookmakers = (
+        source.get("ODDS_BOOKMAKERS") or DEFAULT_BOOKMAKERS
+    ).strip()
+    odds_regions = (source.get("ODDS_REGIONS") or "us").strip()
+    odds_markets = (source.get("ODDS_MARKETS") or "h2h,spreads,totals").strip()
+    odds_monthly_budget = _parse_int(
+        source.get("ODDS_MONTHLY_BUDGET"),
+        "ODDS_MONTHLY_BUDGET",
+        500,
+        min_value=1,
+    )
+    odds_daily_max_credits = _parse_int(
+        source.get("ODDS_DAILY_MAX_CREDITS"),
+        "ODDS_DAILY_MAX_CREDITS",
+        16,
+        min_value=1,
+    )
+
+    watcher_enabled = _parse_bool(source.get("SPREAD_WATCHER_ENABLED"), False)
+    watcher_interval_seconds = max(
+        30,
+        _parse_int(
+            source.get("SPREAD_WATCHER_INTERVAL_SECONDS"),
+            "SPREAD_WATCHER_INTERVAL_SECONDS",
+            300,
+            min_value=1,
+        ),
+    )
+    watcher_min_edge = _parse_float(
+        source.get("SPREAD_WATCHER_MIN_EDGE"),
+        "SPREAD_WATCHER_MIN_EDGE",
+        0.025,
+        strictly_positive=True,
+        max_value=0.99,
+    )
+    paper_poll_seconds = max(
+        15,
+        _parse_int(
+            source.get("SPREAD_PAPER_POLL_SECONDS"),
+            "SPREAD_PAPER_POLL_SECONDS",
+            60,
+            min_value=1,
+        ),
+    )
+
+    host = (source.get("SPREAD_HOST") or "127.0.0.1").strip()
+    port = _parse_int(
+        source.get("SPREAD_PORT"),
+        "SPREAD_PORT",
+        8000,
+        min_value=1,
+        max_value=65535,
+    )
+    raw_log_level = (source.get("LOG_LEVEL") or "INFO").strip().upper()
+    if raw_log_level not in VALID_LOG_LEVELS:
+        raise ValueError(
+            f"Unsupported LOG_LEVEL: {raw_log_level!r}; expected one of {sorted(VALID_LOG_LEVELS)}"
+        )
+
+    backup_dir = Path((source.get("SPREAD_BACKUP_DIR") or "backups").strip())
+    backup_retain = _parse_int(
+        source.get("SPREAD_BACKUP_RETAIN"),
+        "SPREAD_BACKUP_RETAIN",
+        14,
+        min_value=1,
+    )
+
+    alerts_enabled = _parse_bool(source.get("SPREAD_ALERTS_ENABLED"), False)
+    alert_provider = (source.get("SPREAD_ALERT_PROVIDER") or "").strip().lower()
+    if alert_provider not in VALID_ALERT_PROVIDERS:
+        raise ValueError(
+            f"Unsupported SPREAD_ALERT_PROVIDER: {alert_provider!r}; expected one of {sorted(VALID_ALERT_PROVIDERS - {''})}"
+        )
+    raw_alert_url = (source.get("SPREAD_ALERT_URL") or "").strip()
+    if raw_alert_url:
+        alert_url = _normalize_url(raw_alert_url, raw_alert_url, "SPREAD_ALERT_URL")
+        if not (alert_url.startswith("https://") or alert_url.startswith("http://")):
+            raise ValueError(
+                f"SPREAD_ALERT_URL must use http:// or https:// (got {alert_url!r})"
+            )
+    else:
+        alert_url = ""
+    alert_telegram_token = (source.get("SPREAD_TELEGRAM_BOT_TOKEN") or "").strip()
+    alert_telegram_chat_id = (source.get("SPREAD_TELEGRAM_CHAT_ID") or "").strip()
+    alert_min_edge = _parse_float(
+        source.get("SPREAD_ALERT_MIN_EDGE"),
+        "SPREAD_ALERT_MIN_EDGE",
+        0.035,
+        strictly_positive=True,
+        max_value=0.99,
+    )
+    alert_cooldown_minutes = _parse_int(
+        source.get("SPREAD_ALERT_COOLDOWN_MINUTES"),
+        "SPREAD_ALERT_COOLDOWN_MINUTES",
+        60,
+        min_value=1,
+    )
+    alert_rearm_delta = _parse_float(
+        source.get("SPREAD_ALERT_REARM_DELTA"),
+        "SPREAD_ALERT_REARM_DELTA",
+        0.02,
+        min_value=0.0,
+        max_value=0.99,
+    )
+
+    kelly_fraction = _parse_float(
+        source.get("SPREAD_KELLY_FRACTION"),
+        "SPREAD_KELLY_FRACTION",
+        0.25,
+        strictly_positive=True,
+        max_value=1.0,
+    )
+    enforce_taker_depth = _parse_bool(
+        source.get("SPREAD_ENFORCE_TAKER_DEPTH"),
+        False,
+    )
+
+    return Settings(
+        trading_mode=trading_mode,
+        db_path=db_path,
+        paper_starting_cash=paper_starting_cash,
+        max_order_dollars=max_order_dollars,
+        max_daily_spend_dollars=max_daily_spend_dollars,
+        min_cash_reserve_dollars=min_cash_reserve_dollars,
+        prevent_duplicate_ticker=prevent_duplicate_ticker,
+        kalshi_api_key_id=kalshi_api_key_id,
+        kalshi_private_key_path=kalshi_private_key_path,
+        kalshi_trading_api_base=kalshi_trading_api_base,
+        kalshi_public_api_base=kalshi_public_api_base,
+        kalshi_ws_url=kalshi_ws_url,
+        kalshi_web_url=kalshi_web_url,
+        kalshi_balance_cache_ttl=kalshi_balance_cache_ttl,
+        kalshi_meta_cache_ttl=kalshi_meta_cache_ttl,
+        disable_stream=disable_stream,
+        odds_api_key=odds_api_key,
+        odds_api_base=odds_api_base,
+        odds_bookmakers=odds_bookmakers,
+        odds_regions=odds_regions,
+        odds_markets=odds_markets,
+        odds_monthly_budget=odds_monthly_budget,
+        odds_daily_max_credits=odds_daily_max_credits,
+        watcher_enabled=watcher_enabled,
+        watcher_interval_seconds=watcher_interval_seconds,
+        watcher_min_edge=watcher_min_edge,
+        paper_poll_seconds=paper_poll_seconds,
+        host=host,
+        port=port,
+        log_level=raw_log_level,
+        backup_dir=backup_dir,
+        backup_retain=backup_retain,
+        alerts_enabled=alerts_enabled,
+        alert_provider=alert_provider,
+        alert_url=alert_url,
+        alert_telegram_token=alert_telegram_token,
+        alert_telegram_chat_id=alert_telegram_chat_id,
+        alert_min_edge=alert_min_edge,
+        alert_cooldown_minutes=alert_cooldown_minutes,
+        alert_rearm_delta=alert_rearm_delta,
+        kelly_fraction=kelly_fraction,
+        enforce_taker_depth=enforce_taker_depth,
+    )
+
+
+def configure_logging(level: str | None = None) -> logging.Logger:
+    """Configure clean application logging without leaking noisy client debug logs."""
+    resolved = (level or settings.log_level or "INFO").strip().upper()
+    if resolved not in VALID_LOG_LEVELS:
+        resolved = "INFO"
+
+    numeric = getattr(logging, resolved, logging.INFO)
+    fmt = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(level=numeric, format=fmt)
+    else:
+        root.setLevel(numeric)
+        for handler in root.handlers:
+            handler.setFormatter(logging.Formatter(fmt))
+
+    spread_logger = logging.getLogger("spread")
+    spread_logger.setLevel(numeric)
+
+    # Suppress noisy HTTP/async transport debug chatter unless explicit DEBUG is requested.
+    noisy_level = logging.INFO if numeric <= logging.DEBUG else logging.WARNING
+    for noisy_name in ("httpx", "httpcore", "websockets", "asyncio"):
+        logging.getLogger(noisy_name).setLevel(noisy_level)
+
+    return spread_logger
+
+
+settings = load_settings()

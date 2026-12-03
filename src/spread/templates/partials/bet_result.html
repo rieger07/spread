@@ -1,0 +1,13 @@
+{% if status == "ok" %}
+<div class="p-3 rounded-lg bg-emerald-950/60 border border-emerald-700 text-emerald-200 text-sm">
+    [{{ mode|upper }} / {{ style }}] Placed {{ contracts }}x {{ side or 'YES' }} {{ ticker }} @ ${{ price }} (${{ cost }}) — ID: {{ order_id }}
+</div>
+{% elif status == "blocked" %}
+<div class="p-3 rounded-lg bg-red-950/60 border border-red-700 text-red-200 text-sm">
+    Blocked: {{ error }}
+</div>
+{% else %}
+<div class="p-3 rounded-lg bg-red-950/60 border border-red-700 text-red-200 text-sm font-mono">
+    Error: {{ error }}
+</div>
+{% endif %}

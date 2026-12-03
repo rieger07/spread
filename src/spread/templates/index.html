@@ -5,60 +5,95 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Spread — Ironclad Systems</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/static/app.css" />
     <script src="https://unpkg.com/htmx.org@2.0.4"></script>
 </head>
 
-<body class="bg-zinc-950 text-zinc-100 min-h-screen font-sans antialiased">
+<body data-trading-mode="{{ mode }}" hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
+    class="bg-zinc-950 text-zinc-100 min-h-screen font-sans antialiased">
     <div class="max-w-2xl mx-auto px-4 py-6">
         <!-- Header -->
-        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4 mb-5">
-            <div>
-                <div class="flex items-center gap-2">
-                    <h1 class="text-xl font-bold tracking-tight">SPREAD</h1>
-                    <span
-                        class="text-xs font-mono px-2 py-0.5 rounded {{ 'bg-sky-900/60 text-sky-300 border border-sky-700' if mode == 'PAPER' else ('bg-amber-900/60 text-amber-300 border border-amber-700' if mode == 'DEMO' else 'bg-emerald-900/60 text-emerald-300 border border-emerald-700') }}">
-                        {{ mode }}
-                    </span>
-                    <span
-                        class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
-                        Odds API: {{ quota.remaining }} left ({{ quota.daily_allowance }}/d · {{ quota.throttle_mode }})
-                    </span>
+        <header class="border-b border-zinc-800 pb-4 mb-5 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <h1 class="text-xl font-bold tracking-tight">SPREAD</h1>
+                        <span
+                            class="text-xs font-mono px-2 py-0.5 rounded {{ 'bg-sky-900/60 text-sky-300 border border-sky-700' if mode == 'PAPER' else 'bg-emerald-900/60 text-emerald-300 border border-emerald-700' }}">
+                            {{ mode }}
+                        </span>
+                        {% with oob=false %}
+                        {% include "partials/quota_badge.html" %}
+                        {% endwith %}
+                        {% include "partials/watcher_toggle.html" %}
+                        {% include "partials/alerts_toggle.html" %}
+                        {% if auth_mode == 'password' %}
+                        <button type="button" hx-post="/logout"
+                            class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200 hover:border-zinc-700">
+                            Logout
+                        </button>
+                        {% endif %}
+                    </div>
+                    <p class="text-xs text-zinc-400 mt-1">Kalshi Edge Scanner &amp; Guarded Execution</p>
                 </div>
-                <p class="text-xs text-zinc-400 mt-1">Kalshi Edge Scanner &amp; Guarded Execution</p>
             </div>
-            <form hx-post="/scan" hx-target="#edge-list" hx-indicator="#scan-spinner" class="flex items-center gap-2">
+
+            <form id="scan-form" hx-post="/scan" hx-target="#view-content" hx-swap="innerHTML"
+                hx-indicator="#scan-spinner"
+                hx-on::after-request="if (event.detail.successful) setActiveTab('leads')"
+                class="bg-zinc-900/60 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <input type="hidden" name="sort" id="scan-sort-input" value="{{ sort_by or 'date_edge' }}" />
-                <label class="text-xs text-zinc-400" title="Set to -10 to load full slate for testing">Min %</label>
-                <input type="number" name="min_edge_pct" step="0.5" value="2.5"
-                    class="w-16 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
-                <button type="submit"
-                    class="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium flex items-center gap-2">
-                    <span>Scan Now</span>
-                    <span id="scan-spinner" class="htmx-indicator animate-spin">⟳</span>
-                </button>
+
+                <div class="flex flex-wrap items-center gap-3">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        {% for sport_key, label in all_sports %}
+                        <label
+                            class="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 cursor-pointer hover:border-zinc-700 font-mono text-[11px]">
+                            <input type="checkbox" name="sports" value="{{ sport_key }}" onchange="updateScanEstimate()"
+                                {{ 'checked' if sport_key in selected_sports else '' }}
+                                class="accent-indigo-500 rounded" />
+                            <span>{{ label }}</span>
+                        </label>
+                        {% endfor %}
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        {% for mtype in all_markets %}
+                        <label
+                            class="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 cursor-pointer hover:border-zinc-700 font-mono text-[11px]">
+                            <input type="checkbox" name="markets" value="{{ mtype }}" onchange="updateScanEstimate()"
+                                {{ 'checked' if mtype in selected_markets else '' }}
+                                class="accent-indigo-500 rounded" />
+                            <span>{{ mtype }}</span>
+                        </label>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <label class="text-zinc-400" title="Set to -10 to load full slate for testing">Min %</label>
+                    <input type="number" name="min_edge_pct" step="0.5" value="2.5"
+                        class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 font-mono" />
+                    <label class="inline-flex items-center gap-1 text-zinc-400 cursor-pointer font-mono text-[11px]"
+                        title="Bypass sport cooldown window">
+                        <input type="checkbox" name="force" value="true" class="accent-amber-500 rounded" />
+                        <span>Force</span>
+                    </label>
+                    <span id="scan-credit-est" class="text-[11px] font-mono text-zinc-400">Est. ≤ 12 cr</span>
+                    <button type="submit"
+                        class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium flex items-center gap-1.5">
+                        <span>Scan Now</span>
+                        <span id="scan-spinner" class="htmx-indicator animate-spin">⟳</span>
+                    </button>
+                </div>
             </form>
         </header>
 
         <!-- KPI / Bankroll Bar -->
-        <div class="grid grid-cols-3 gap-3 mb-5">
-            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
-                <div class="text-xs text-zinc-400">Cash</div>
-                <div class="text-lg font-mono font-semibold">${{ balance.cash }}</div>
-            </div>
-            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
-                <div class="text-xs text-zinc-400">Portfolio</div>
-                <div class="text-lg font-mono font-semibold">${{ balance.portfolio }}</div>
-            </div>
-            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
-                <div class="text-xs text-zinc-400">Daily Spend</div>
-                <div class="text-lg font-mono font-semibold">${{ daily_spend }} <span class="text-xs text-zinc-500">/
-                        ${{ max_daily }}</span></div>
-            </div>
-        </div>
+        {% include "partials/kpi_bar.html" %}
 
-        <!-- 3-View Switcher under KPI -->
-        <nav id="view-tabs" class="grid grid-cols-3 gap-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-1 mb-5">
+        <!-- 4-View Switcher under KPI -->
+        <nav id="view-tabs" class="grid grid-cols-4 gap-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-1 mb-5">
             <button type="button" hx-get="/views/leads" hx-target="#view-content" onclick="setActiveTab('leads')"
                 id="tab-btn-leads"
                 class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'leads' else 'text-zinc-400 hover:text-zinc-200' }}">
@@ -74,6 +109,11 @@
                 class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'orders' else 'text-zinc-400 hover:text-zinc-200' }}">
                 Orders
             </button>
+            <button type="button" hx-get="/views/history" hx-target="#view-content" onclick="setActiveTab('history')"
+                id="tab-btn-history"
+                class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'history' else 'text-zinc-400 hover:text-zinc-200' }}">
+                History
+            </button>
         </nav>
 
         <!-- Active View Container -->
@@ -82,9 +122,159 @@
         </div>
     </div>
 
+    <!-- Real-Money PROD Confirmation Modal -->
+    <dialog id="prod-confirm-modal"
+        class="bg-zinc-900 text-zinc-100 border border-amber-700/80 rounded-2xl p-5 max-w-sm w-full backdrop:bg-black/75">
+        <div class="space-y-3">
+            <div class="flex items-center gap-2">
+                <span class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700">PROD</span>
+                <h3 class="text-sm font-semibold">Confirm Live Kalshi Order</h3>
+            </div>
+            <p id="prod-confirm-summary" class="text-xs font-mono text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg p-3 leading-relaxed"></p>
+            <div class="flex items-center justify-end gap-2 pt-1">
+                <button type="button" id="prod-confirm-cancel"
+                    class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200">
+                    Cancel
+                </button>
+                <button type="button" id="prod-confirm-submit"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white">
+                    Confirm &amp; Send
+                </button>
+            </div>
+        </div>
+    </dialog>
+
     <script>
+        function updateScanEstimate() {
+            const sports = document.querySelectorAll('#scan-form input[name="sports"]:checked').length;
+            const markets = document.querySelectorAll('#scan-form input[name="markets"]:checked').length;
+            const el = document.getElementById("scan-credit-est");
+            if (el) el.textContent = `Est. ≤ ${sports * markets} cr`;
+        }
+        updateScanEstimate();
+
+        function isEditingContainer(containerId) {
+            const container = document.getElementById(containerId);
+            if (!container) return false;
+            const active = document.activeElement;
+            if (active && container.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
+                return true;
+            }
+            return Boolean(container.querySelector('[data-dirty="true"]'));
+        }
+
+        document.addEventListener("input", (evt) => {
+            const form = evt.target && evt.target.closest("#view-content form");
+            if (form) form.dataset.dirty = "true";
+            if (evt.target && evt.target.name === "stake") {
+                evt.target.dataset.userEdited = "true";
+            }
+        });
+        document.addEventListener("change", (evt) => {
+            const form = evt.target && evt.target.closest("#view-content form");
+            if (form) form.dataset.dirty = "true";
+        });
+        document.addEventListener("htmx:afterRequest", (evt) => {
+            if (evt.target && evt.target.dataset) {
+                delete evt.target.dataset.dirty;
+            }
+        });
+
+        function updateEdgeCard(selectEl) {
+            const card = selectEl.closest("[id^='card-']");
+            if (!card) return;
+            const opt = selectEl.options[selectEl.selectedIndex];
+            const isMaker = opt && opt.dataset.isMaker === "true";
+
+            const edgeValEl = card.querySelector("[data-edge-val]");
+            const edgeLabelEl = card.querySelector("[data-edge-label]");
+            const priceLabelEl = card.querySelector("[data-price-label]");
+            const priceValEl = card.querySelector("[data-price-val]");
+
+            const bidRaw = parseFloat(card.dataset.bid);
+            const bidStr = Number.isFinite(bidRaw) ? `${Math.round(bidRaw * 100)}¢` : "—";
+            const askCents = Math.round(parseFloat(card.dataset.ask) * 100);
+            const makerCents = Math.round(parseFloat(card.dataset.makerPrice) * 100);
+            const edgeStr = isMaker ? card.dataset.makerEdge : card.dataset.takerEdge;
+            const edgeNum = parseFloat(edgeStr);
+
+            edgeValEl.textContent = edgeStr + "%";
+            edgeValEl.className = (edgeNum >= 0 ? "text-emerald-400" : "text-zinc-400") + " font-mono font-bold text-lg";
+            edgeLabelEl.textContent = isMaker ? "Maker Net Edge" : "Taker Net Edge";
+            priceLabelEl.textContent = isMaker
+                ? `Maker Bid (${bidStr} / ${askCents}¢)`
+                : `Kalshi Ask (${bidStr} / ${askCents}¢)`;
+            priceValEl.textContent = (isMaker ? makerCents : askCents) + "¢";
+
+            const kellyStr = isMaker ? card.dataset.makerKelly : card.dataset.takerKelly;
+            const evStr = isMaker ? card.dataset.makerEv : card.dataset.takerEv;
+            const kellyEl = card.querySelector("[data-kelly-val]");
+            const evEl = card.querySelector("[data-ev-val]");
+            if (kellyEl && kellyStr) {
+                kellyEl.textContent = parseFloat(kellyStr) > 0 ? `$${kellyStr}` : "Pass ($0.00)";
+            }
+            if (evEl) {
+                evEl.textContent = evStr ? `EV $${evStr}` : "";
+            }
+            const stakeInput = card.querySelector("input[name='stake']");
+            if (stakeInput && stakeInput.dataset.userEdited !== "true" && kellyStr) {
+                const numericKelly = parseFloat(kellyStr);
+                stakeInput.value = numericKelly >= 0.50 ? kellyStr : "1.00";
+            }
+        }
+
+        let _pendingConfirmIssue = null;
+        document.addEventListener("htmx:confirm", (evt) => {
+            if (document.body.dataset.tradingMode !== "PROD") return;
+            const form = evt.target && evt.target.closest ? evt.target.closest("[data-confirm-trade='true']") : null;
+            if (!form) return;
+
+            evt.preventDefault();
+            const modal = document.getElementById("prod-confirm-modal");
+            const summaryEl = document.getElementById("prod-confirm-summary");
+            if (!modal || !summaryEl || typeof modal.showModal !== "function") {
+                evt.detail.issueRequest(true);
+                return;
+            }
+
+            const card = form.closest("[id^='card-']");
+            const ticker = (card && card.dataset.ticker) || form.dataset.ticker || "market";
+            const side = (card && card.dataset.side) || form.dataset.side || "YES";
+            const stakeInput = form.querySelector("input[name='stake']");
+            const stratSelect = form.querySelector("select[name='strategy_name']");
+            const priceInput = form.querySelector("input[name='price']");
+            const qtyInput = form.querySelector("input[name='contracts']");
+
+            if (stakeInput && stratSelect && card) {
+                const isMaker = stratSelect.options[stratSelect.selectedIndex]?.dataset.isMaker === "true";
+                const estPrice = parseFloat(isMaker ? card.dataset.makerPrice : card.dataset.ask);
+                const stake = parseFloat(stakeInput.value || "0");
+                const estContracts = estPrice > 0 ? Math.floor(stake / estPrice) : 0;
+                const estCost = (estContracts * estPrice).toFixed(2);
+                summaryEl.textContent = `BUY ${estContracts}x ${side} on ${ticker} @ ~$${estPrice.toFixed(2)} (est. $${estCost} via ${stratSelect.options[stratSelect.selectedIndex].text})`;
+            } else if (priceInput && qtyInput) {
+                summaryEl.textContent = `SELL ${qtyInput.value}x ${side} on ${ticker} @ $${parseFloat(priceInput.value).toFixed(2)}`;
+            } else {
+                summaryEl.textContent = `Submit live PROD order on ${ticker} (${side})`;
+            }
+
+            _pendingConfirmIssue = () => evt.detail.issueRequest(true);
+            modal.showModal();
+        });
+
+        document.getElementById("prod-confirm-cancel")?.addEventListener("click", () => {
+            _pendingConfirmIssue = null;
+            document.getElementById("prod-confirm-modal")?.close();
+        });
+        document.getElementById("prod-confirm-submit")?.addEventListener("click", () => {
+            const fn = _pendingConfirmIssue;
+            _pendingConfirmIssue = null;
+            document.getElementById("prod-confirm-modal")?.close();
+            if (fn) fn();
+        });
+
         function setActiveTab(name) {
-            for (const t of ["leads", "positions", "orders"]) {
+            for (const t of ["leads", "positions", "orders", "history"]) {
                 const el = document.getElementById("tab-btn-" + t);
                 if (!el) continue;
                 if (t === name) {
@@ -135,12 +325,13 @@
 
         function toggleDismissedView(btn) {
             const nextView = btn.dataset.edgeView === "dismissed" ? "open" : "dismissed";
+            const count = btn.dataset.dismissedCount || "0";
             btn.dataset.edgeView = nextView;
             if (nextView === "dismissed") {
                 btn.textContent = "Back to Open";
                 btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-amber-950/70 text-amber-300 border-amber-700/80";
             } else {
-                btn.textContent = "View Dismissed";
+                btn.textContent = `View Dismissed (${count})`;
                 btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200";
             }
             const url = new URL(window.location);

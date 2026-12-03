@@ -1,0 +1,17 @@
+<span id="alerts-control" class="inline-flex items-center gap-1">
+    <button id="alerts-toggle-btn" type="button" hx-post="/alerts/toggle" hx-target="#alerts-control" hx-swap="outerHTML"
+        title="{{ 'Alerts via ' ~ (alerts.provider or 'unconfigured') ~ ' (min ' ~ alerts.min_edge_pct ~ '%)' }}"
+        class="text-[11px] font-mono px-2 py-0.5 rounded border transition {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-700/80' if alerts.enabled else 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200' }}">
+        Alerts: {{ 'ON' if alerts.enabled else 'OFF' }}
+    </button>
+    {% if alerts.configured %}
+    <button type="button" hx-post="/alerts/test" hx-target="#alerts-control" hx-swap="outerHTML"
+        title="Send a test alert to {{ alerts.provider }}"
+        class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200 hover:border-zinc-700">
+        Test
+    </button>
+    {% endif %}
+    {% if test_flash %}
+    <span class="text-[10px] font-mono {{ 'text-emerald-300' if test_ok else 'text-rose-300' }}">{{ test_flash }}</span>
+    {% endif %}
+</span>
