@@ -1,6 +1,6 @@
 [project]
 name = "spread"
-version = "0.1.0"
+version = "1.0.0"
 description = "Kalshi vs. sharp sportsbook edge scanner, paper simulator, and guarded execution dashboard."
 authors = [
     { name = "Steve Rieger", email = "rieger07@gmail.com" }
