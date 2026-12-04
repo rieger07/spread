@@ -3,6 +3,9 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
+KALSHI_TAKER_FEE_COEFF = 0.07
+KALSHI_SPORTS_MAKER_FEE_COEFF = 0.0175
+
 
 @dataclass(frozen=True)
 class StrategyConfig:
@@ -11,8 +14,8 @@ class StrategyConfig:
     min_net_edge: float
     prefer_maker: bool = False
     maker_price_offset: Decimal = Decimal("0.01")
-    maker_fee_rate: float = 0.0
-    taker_fee_coeff: float = 0.07
+    maker_fee_rate: float = KALSHI_SPORTS_MAKER_FEE_COEFF
+    taker_fee_coeff: float = KALSHI_TAKER_FEE_COEFF
     stake_dollars: Decimal = Decimal("5.00")
 
 
@@ -22,7 +25,7 @@ STRATEGIES: dict[str, StrategyConfig] = {
         label="Taker (Cross Ask)",
         min_net_edge=0.03,
         prefer_maker=False,
-        taker_fee_coeff=0.07,
+        taker_fee_coeff=KALSHI_TAKER_FEE_COEFF,
         stake_dollars=Decimal("5.00"),
     ),
     "maker_1c_2pct": StrategyConfig(
@@ -31,7 +34,7 @@ STRATEGIES: dict[str, StrategyConfig] = {
         min_net_edge=0.02,
         prefer_maker=True,
         maker_price_offset=Decimal("0.01"),
-        maker_fee_rate=0.0,
+        maker_fee_rate=KALSHI_SPORTS_MAKER_FEE_COEFF,
         stake_dollars=Decimal("5.00"),
     ),
 }
@@ -80,6 +83,7 @@ def compute_kelly_sizing(
     """Compute fee-adjusted fractional Kelly stake & whole contracts for a binary contract."""
     zero = {
         "stake_dollars": Decimal("0.00"),
+        "raw_stake_dollars": Decimal("0.00"),
         "contracts": 0,
         "fee_dollars": Decimal("0.00"),
         "expected_ev_dollars": Decimal("0.00"),
@@ -140,6 +144,7 @@ def compute_kelly_sizing(
     if contracts < 1:
         return {
             **zero,
+            "raw_stake_dollars": raw_stake,
             "kelly_pct": round(float(frac_kelly) * 100.0, 2),
             "full_kelly_pct": round(float(full_kelly) * 100.0, 2),
             "capped_by": capped_by or "below_min_contract",
@@ -147,12 +152,20 @@ def compute_kelly_sizing(
 
     stake_dollars = (Decimal(contracts) * price_dec).quantize(Decimal("0.01"))
     fee_dollars = exact_kalshi_fee_dollars(price_dec, contracts, coeff=fee_coeff)
-    expected_ev_dollars = (
-        Decimal(contracts) * (Decimal(str(fair_prob)) - price_dec) - fee_dollars
-    ).quantize(Decimal("0.01"))
+    raw_ev = Decimal(contracts) * (fair_dec - price_dec) - fee_dollars
+    if raw_ev <= Decimal("0"):
+        return {
+            **zero,
+            "raw_stake_dollars": raw_stake,
+            "kelly_pct": round(float(frac_kelly) * 100.0, 2),
+            "full_kelly_pct": round(float(full_kelly) * 100.0, 2),
+            "capped_by": "fee_exceeds_edge",
+        }
+    expected_ev_dollars = raw_ev.quantize(Decimal("0.01"))
 
     return {
         "stake_dollars": stake_dollars,
+        "raw_stake_dollars": raw_stake,
         "contracts": contracts,
         "fee_dollars": fee_dollars,
         "expected_ev_dollars": expected_ev_dollars,
@@ -160,3 +173,34 @@ def compute_kelly_sizing(
         "full_kelly_pct": round(float(full_kelly) * 100.0, 2),
         "capped_by": capped_by,
     }
+
+
+def format_kelly_label(sizing: dict[str, Any], price: Decimal) -> str:
+    """Format Kelly stake or explicit Pass reason for lead cards."""
+    contracts = int(sizing.get("contracts") or 0)
+    stake = Decimal(str(sizing.get("stake_dollars") or "0.00"))
+    if contracts >= 1 and stake > Decimal("0.00"):
+        return f"${stake:.2f}"
+
+    reason = str(sizing.get("capped_by") or "")
+    if reason == "no_edge":
+        return "Pass (no edge)"
+    if reason == "fee_exceeds_edge":
+        return "Pass (fee > edge)"
+    if reason == "cash_reserve":
+        return "Pass (cash reserve)"
+    if reason == "daily_cap":
+        return "Pass (daily cap)"
+    if reason == "max_order":
+        return "Pass (max order)"
+    if reason == "below_min_contract":
+        raw_stake = Decimal(str(sizing.get("raw_stake_dollars") or "0.00"))
+        price_cents = int(
+            (
+                Decimal(str(price)).quantize(Decimal("0.01")) * Decimal(100)
+            ).to_integral_value()
+        )
+        return f"Pass (${raw_stake:.2f} < {price_cents}¢)"
+    if reason == "invalid":
+        return "Pass (invalid)"
+    return "Pass ($0.00)"

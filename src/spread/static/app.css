@@ -369,3 +369,115 @@ table {
 .focus\:outline-none:focus { outline: 2px solid transparent; outline-offset: 2px; }
 
 .backdrop\:bg-black\/75::backdrop { background-color: rgb(0 0 0 / 0.75); }
+
+/* Live value-change flash animations */
+@keyframes val-flash-up {
+  0% {
+    background-color: rgb(16 185 129 / 0.36);
+    box-shadow: 0 0 0 3px rgb(16 185 129 / 0.24);
+    color: #a7f3d0;
+  }
+  30% {
+    background-color: rgb(16 185 129 / 0.2);
+    box-shadow: 0 0 0 2px rgb(16 185 129 / 0.12);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(16 185 129 / 0);
+  }
+}
+
+@keyframes val-flash-down {
+  0% {
+    background-color: rgb(244 63 94 / 0.36);
+    box-shadow: 0 0 0 3px rgb(244 63 94 / 0.24);
+    color: #fecdd3;
+  }
+  30% {
+    background-color: rgb(244 63 94 / 0.2);
+    box-shadow: 0 0 0 2px rgb(244 63 94 / 0.12);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(244 63 94 / 0);
+  }
+}
+
+@keyframes val-flash-neutral {
+  0% {
+    background-color: rgb(99 102 241 / 0.36);
+    box-shadow: 0 0 0 3px rgb(99 102 241 / 0.24);
+    color: #c7d2fe;
+  }
+  30% {
+    background-color: rgb(99 102 241 / 0.2);
+    box-shadow: 0 0 0 2px rgb(99 102 241 / 0.12);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(99 102 241 / 0);
+  }
+}
+
+@keyframes card-flash-up {
+  0% {
+    border-color: #10b981;
+    box-shadow: 0 0 0 1px rgb(16 185 129 / 0.5), 0 0 18px -4px rgb(16 185 129 / 0.35);
+  }
+  35% {
+    border-color: rgb(16 185 129 / 0.65);
+    box-shadow: 0 0 0 1px rgb(16 185 129 / 0.25), 0 0 12px -4px rgb(16 185 129 / 0.2);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(16 185 129 / 0), 0 0 0 0 rgb(16 185 129 / 0);
+  }
+}
+
+@keyframes card-flash-down {
+  0% {
+    border-color: #f43f5e;
+    box-shadow: 0 0 0 1px rgb(244 63 94 / 0.5), 0 0 18px -4px rgb(244 63 94 / 0.35);
+  }
+  35% {
+    border-color: rgb(244 63 94 / 0.65);
+    box-shadow: 0 0 0 1px rgb(244 63 94 / 0.25), 0 0 12px -4px rgb(244 63 94 / 0.2);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(244 63 94 / 0), 0 0 0 0 rgb(244 63 94 / 0);
+  }
+}
+
+@keyframes card-flash-neutral {
+  0% {
+    border-color: #6366f1;
+    box-shadow: 0 0 0 1px rgb(99 102 241 / 0.5), 0 0 18px -4px rgb(99 102 241 / 0.35);
+  }
+  35% {
+    border-color: rgb(99 102 241 / 0.65);
+    box-shadow: 0 0 0 1px rgb(99 102 241 / 0.25), 0 0 12px -4px rgb(99 102 241 / 0.2);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(99 102 241 / 0), 0 0 0 0 rgb(99 102 241 / 0);
+  }
+}
+
+.val-flash-up,
+.val-flash-down,
+.val-flash-neutral {
+  border-radius: 0.25rem;
+}
+
+.val-flash-up { animation: val-flash-up 1.4s cubic-bezier(0.22, 1, 0.36, 1); }
+.val-flash-down { animation: val-flash-down 1.4s cubic-bezier(0.22, 1, 0.36, 1); }
+.val-flash-neutral { animation: val-flash-neutral 1.4s cubic-bezier(0.22, 1, 0.36, 1); }
+.card-flash-up { animation: card-flash-up 1.6s cubic-bezier(0.22, 1, 0.36, 1); }
+.card-flash-down { animation: card-flash-down 1.6s cubic-bezier(0.22, 1, 0.36, 1); }
+.card-flash-neutral { animation: card-flash-neutral 1.6s cubic-bezier(0.22, 1, 0.36, 1); }
+
+@media (prefers-reduced-motion: reduce) {
+  .val-flash-up,
+  .val-flash-down,
+  .val-flash-neutral,
+  .card-flash-up,
+  .card-flash-down,
+  .card-flash-neutral {
+    animation-duration: 0.4s;
+  }
+}

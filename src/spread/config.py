@@ -175,6 +175,7 @@ class Settings:
     alerts_enabled: bool
     alert_provider: str
     alert_url: str
+    alert_token: str
     alert_telegram_token: str
     alert_telegram_chat_id: str
     alert_min_edge: float
@@ -407,6 +408,7 @@ def load_settings(
             )
     else:
         alert_url = ""
+    alert_token = (source.get("SPREAD_ALERT_TOKEN") or "").strip()
     alert_telegram_token = (source.get("SPREAD_TELEGRAM_BOT_TOKEN") or "").strip()
     alert_telegram_chat_id = (source.get("SPREAD_TELEGRAM_CHAT_ID") or "").strip()
     alert_min_edge = _parse_float(
@@ -478,6 +480,7 @@ def load_settings(
         alerts_enabled=alerts_enabled,
         alert_provider=alert_provider,
         alert_url=alert_url,
+        alert_token=alert_token,
         alert_telegram_token=alert_telegram_token,
         alert_telegram_chat_id=alert_telegram_chat_id,
         alert_min_edge=alert_min_edge,

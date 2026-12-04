@@ -1417,7 +1417,7 @@ class KalshiClient:
             if TRADING_MODE == "paper":
                 is_taker = not eff_prefer_maker
                 paper_status = "filled" if is_taker else "resting"
-                paper_fee = f"{fee_total:.2f}" if is_taker else "0.00"
+                paper_fee = f"{fee_total:.2f}"
                 paper_id = db.record_paper_order(
                     ticker=ticker,
                     strategy=strat.name,

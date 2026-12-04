@@ -105,10 +105,10 @@ class Phase3Tests(unittest.TestCase):
         self.assertEqual(taker_res["fee"], "0.18")
         self.assertTrue(maker_res["ok"])
         self.assertEqual(maker_res["status"], "resting")
-        self.assertEqual(maker_res["fee"], "0.00")
+        self.assertEqual(maker_res["fee"], "0.05")
 
-        # Cash = 30.00 - (5.00 + 0.18 taker) - (4.90 maker resting) = 19.92
-        self.assertEqual(db.get_paper_cash(), Decimal("19.92"))
+        # Cash = 30.00 - (5.00 + 0.18 taker) - (4.90 + 0.05 maker resting) = 19.87
+        self.assertEqual(db.get_paper_cash(), Decimal("19.87"))
 
         # Update live snapshot bid to 0.60 -> portfolio value of filled taker (10x) = $6.00
         db.upsert_kalshi_snapshot(
@@ -119,7 +119,7 @@ class Phase3Tests(unittest.TestCase):
             updated_at=datetime.now(UTC).isoformat(),
         )
         bal = kalshi.kalshi_client.get_balance()
-        self.assertEqual(bal["cash"], "19.92")
+        self.assertEqual(bal["cash"], "19.87")
         self.assertEqual(bal["portfolio"], "6.00")
 
     def test_paper_live_quote_maker_fill_yes_and_no(self) -> None:
@@ -407,24 +407,26 @@ class Phase3Tests(unittest.TestCase):
                 self.assertIn("function updateEdgeCard", dash.text)
                 # updateEdgeCard was moved out of edges.html into index.html (only 1 definition)
                 self.assertEqual(dash.text.count("function updateEdgeCard("), 1)
-                self.assertIn(
-                    "every 15s[!isEditingContainer('edge-list')]", dash.text
-                )
+                self.assertIn('data-live-poll="edges"', dash.text)
+                self.assertNotIn("every 15s", dash.text)
+                self.assertIn("function pollEdgesLive(", dash.text)
+                self.assertIn("function flashElement(", dash.text)
+                self.assertIn("function flashCardDiff(", dash.text)
+                self.assertIn("updateEdgeCard(selectEl, true)", dash.text)
+                self.assertIn("function toggleBookDepth(", dash.text)
                 csrf = dash.text.split('"X-CSRF-Token": "')[1].split('"')[0]
 
-                # Positions and Orders views have editing polling guards & Paper Sync button
+                # Positions and Orders views use non-destructive live polling & have Paper Sync button
                 pos_view = client.get("/views/positions")
                 self.assertEqual(pos_view.status_code, 200)
-                self.assertIn(
-                    "every 10s[!isEditingContainer('active-positions')]", pos_view.text
-                )
+                self.assertIn('data-live-poll="positions"', pos_view.text)
+                self.assertNotIn("every 10s", pos_view.text)
                 self.assertIn("Sync Fills / Settle", pos_view.text)
 
                 ord_view = client.get("/views/orders")
                 self.assertEqual(ord_view.status_code, 200)
-                self.assertIn(
-                    "every 10s[!isEditingContainer('open-orders')]", ord_view.text
-                )
+                self.assertIn('data-live-poll="orders"', ord_view.text)
+                self.assertNotIn("every 10s", ord_view.text)
 
                 # Dismiss returns OOB #toggle-dismissed-btn updating dismissed count to 1
                 dis = client.post(
@@ -478,6 +480,124 @@ class Phase3Tests(unittest.TestCase):
                     "Synced 2 market(s): 1 filled, 1 settled, 0 canceled",
                     sync_resp.text,
                 )
+
+    def test_live_json_endpoints_for_in_place_updates(self) -> None:
+        self._seed_edge("KX-LIVE-1", side="YES", fair_prob=0.62, ask=0.50)
+        now_iso = datetime.now(UTC).isoformat()
+        db.upsert_kalshi_snapshot(
+            ticker="KX-LIVE-1",
+            ask=0.50,
+            bid=0.48,
+            meta_hydrated_at=now_iso,
+            updated_at=now_iso,
+        )
+        db.record_paper_order(
+            ticker="KX-POS-1",
+            strategy="taker_3pct",
+            order_style="taker",
+            side="yes",
+            price="0.50",
+            contracts=4,
+            cost="2.00",
+            fair_prob=0.60,
+            status="filled",
+            fee_dollars="0.08",
+        )
+        db.upsert_kalshi_snapshot(
+            ticker="KX-POS-1",
+            ask=0.56,
+            bid=0.54,
+            meta_hydrated_at=now_iso,
+            updated_at=now_iso,
+        )
+        ord_id = db.record_paper_order(
+            ticker="KX-ORD-1",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            side="yes",
+            price="0.45",
+            contracts=3,
+            cost="1.35",
+            fair_prob=0.55,
+            status="resting",
+        )
+        db.upsert_kalshi_snapshot(
+            ticker="KX-ORD-1",
+            ask=0.47,
+            bid=0.45,
+            meta_hydrated_at=now_iso,
+            updated_at=now_iso,
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "SPREAD_DISABLE_STREAM": "true",
+                "SPREAD_AUTH_MODE": "disabled",
+                "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                "SPREAD_COOKIE_SECURE": "false",
+            },
+        ):
+            with TestClient(app) as client:
+                e1 = client.get("/edges/live?edge_view=open")
+                self.assertEqual(e1.status_code, 200)
+                d1 = e1.json()
+                self.assertEqual(d1["edge_view"], "open")
+                item1 = d1["edges"]["KX-LIVE-1-YES"]
+                self.assertEqual(item1["bid"], "0.48")
+                self.assertEqual(item1["ask"], "0.50")
+                self.assertEqual(item1["fair_pct"], "62.0%")
+                self.assertEqual(item1["maker_price"], "0.49")
+                self.assertEqual(item1["maker_edge"], "+12.5")
+                self.assertTrue(item1["maker_kelly_label"].startswith("$"))
+                self.assertTrue(bool(item1["taker_kelly_label"]))
+
+                # Update live snapshot ask/bid and verify /edges/live reflects new maker/taker math
+                db.upsert_kalshi_snapshot(
+                    ticker="KX-LIVE-1",
+                    ask=0.54,
+                    bid=0.52,
+                    meta_hydrated_at=datetime.now(UTC).isoformat(),
+                    updated_at=datetime.now(UTC).isoformat(),
+                )
+                e2 = client.get("/edges/live?edge_view=open")
+                self.assertEqual(e2.status_code, 200)
+                item2 = e2.json()["edges"]["KX-LIVE-1-YES"]
+                self.assertEqual(item2["bid"], "0.52")
+                self.assertEqual(item2["ask"], "0.54")
+                self.assertEqual(item2["maker_price"], "0.53")
+                self.assertEqual(item2["maker_edge"], "+8.6")
+                self.assertNotEqual(item2["taker_edge"], item1["taker_edge"])
+
+                p1 = client.get("/positions/live")
+                self.assertEqual(p1.status_code, 200)
+                pos = p1.json()["positions"]["KX-POS-1:YES"]
+                self.assertEqual(pos["bid_cents"], "54¢")
+                self.assertEqual(pos["ask_cents"], "56¢")
+                self.assertEqual(pos["value"], "2.16")
+                self.assertEqual(pos["pnl"], "+0.08")
+
+                db.upsert_kalshi_snapshot(
+                    ticker="KX-POS-1",
+                    ask=0.61,
+                    bid=0.60,
+                    meta_hydrated_at=datetime.now(UTC).isoformat(),
+                    updated_at=datetime.now(UTC).isoformat(),
+                )
+                p2 = client.get("/positions/live")
+                pos2 = p2.json()["positions"]["KX-POS-1:YES"]
+                self.assertEqual(pos2["bid_cents"], "60¢")
+                self.assertEqual(pos2["value"], "2.40")
+                self.assertEqual(pos2["pnl"], "+0.32")
+
+                o1 = client.get("/orders/live")
+                self.assertEqual(o1.status_code, 200)
+                ord_data = o1.json()["orders"][str(ord_id)]
+                self.assertEqual(ord_data["price"], "0.45")
+                self.assertEqual(ord_data["contracts"], "3")
+                self.assertEqual(ord_data["cost"], "1.35")
+                self.assertEqual(ord_data["bid_cents"], "45¢")
+                self.assertEqual(ord_data["ask_cents"], "47¢")
 
 
 if __name__ == "__main__":

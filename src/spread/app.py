@@ -35,7 +35,12 @@ from spread.security import (
     verify_password,
     verify_payload,
 )
-from spread.strategy import STRATEGIES, compute_kelly_sizing
+from spread.strategy import (
+    STRATEGIES,
+    compute_kelly_sizing,
+    format_kelly_label,
+    kalshi_fee_per_contract,
+)
 from spread.stream import stream_controller
 from spread.watcher import watcher_controller
 
@@ -84,22 +89,32 @@ def _sizing_context() -> dict[str, Any]:
     spend, verified = kalshi_client.get_daily_spend_status()
     bankroll: Decimal | None = None
     deployable_cash: Decimal | None = None
+    cash_dec: Decimal | None = None
+    portfolio_dec = Decimal("0.00")
+
+    if bal.get("cash") not in (None, "—"):
+        try:
+            cash_dec = Decimal(str(bal["cash"]))
+            deployable_cash = max(
+                Decimal("0.00"), cash_dec - kalshi_mod.MIN_CASH_RESERVE_DOLLARS
+            )
+        except Exception:
+            cash_dec = None
+            deployable_cash = None
+
+    if bal.get("portfolio") not in (None, "—"):
+        try:
+            portfolio_dec = max(Decimal("0.00"), Decimal(str(bal["portfolio"])))
+        except Exception:
+            portfolio_dec = Decimal("0.00")
 
     if bal.get("total") not in (None, "—"):
         try:
             bankroll = Decimal(str(bal["total"]))
         except Exception:
             bankroll = None
-    if bal.get("cash") not in (None, "—"):
-        try:
-            cash_dec = Decimal(str(bal["cash"]))
-            if bankroll is None or bankroll <= Decimal("0.00"):
-                bankroll = cash_dec
-            deployable_cash = max(
-                Decimal("0.00"), cash_dec - kalshi_mod.MIN_CASH_RESERVE_DOLLARS
-            )
-        except Exception:
-            deployable_cash = None
+    if (bankroll is None or bankroll <= Decimal("0.00")) and cash_dec is not None:
+        bankroll = (cash_dec + portfolio_dec).quantize(Decimal("0.01"))
 
     remaining_daily = (
         max(Decimal("0.00"), kalshi_mod.MAX_DAILY_SPEND_DOLLARS - spend)
@@ -174,12 +189,24 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
         maker_price_dec = Decimal(f"{max(0.01, raw_maker):.2f}")
         taker_price_dec = Decimal(f"{max(0.01, min(0.99, ask_num)):.2f}")
 
+        maker_strat = STRATEGIES["maker_1c_2pct"]
+        taker_strat = STRATEGIES["taker_3pct"]
+        maker_fee = kalshi_fee_per_contract(
+            float(maker_price_dec),
+            reference_stake=kalshi_mod.MAX_ORDER_DOLLARS,
+            coeff=maker_strat.maker_fee_rate,
+        )
+        maker_net_edge = float(item["fair_prob"]) - float(maker_price_dec) - maker_fee
+        item["maker_price"] = float(maker_price_dec)
+        item["maker_fee"] = maker_fee
+        item["maker_net_edge"] = maker_net_edge
+
         if sizing is not None and sizing["bankroll"] is not None and sizing["bankroll"] > Decimal("0.00"):
             m_kelly = compute_kelly_sizing(
                 fair_prob=float(item["fair_prob"]),
                 price=maker_price_dec,
                 bankroll=sizing["bankroll"],
-                fee_coeff=0.0,
+                fee_coeff=maker_strat.maker_fee_rate,
                 kelly_fraction=sizing["kelly_fraction"],
                 max_order=sizing["max_order"],
                 remaining_daily=sizing["remaining_daily"],
@@ -189,32 +216,36 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
                 fair_prob=float(item["fair_prob"]),
                 price=taker_price_dec,
                 bankroll=sizing["bankroll"],
-                fee_coeff=0.07,
+                fee_coeff=taker_strat.taker_fee_coeff,
                 kelly_fraction=sizing["kelly_fraction"],
                 max_order=sizing["max_order"],
                 remaining_daily=sizing["remaining_daily"],
                 deployable_cash=sizing["deployable_cash"],
             )
             item["maker_kelly_stake"] = f"{m_kelly['stake_dollars']:.2f}"
+            item["maker_kelly_label"] = format_kelly_label(m_kelly, maker_price_dec)
             item["maker_kelly_contracts"] = m_kelly["contracts"]
             item["maker_kelly_ev"] = f"{m_kelly['expected_ev_dollars']:+.2f}"
             item["maker_kelly_pct"] = m_kelly["kelly_pct"]
             item["taker_kelly_stake"] = f"{t_kelly['stake_dollars']:.2f}"
+            item["taker_kelly_label"] = format_kelly_label(t_kelly, taker_price_dec)
             item["taker_kelly_contracts"] = t_kelly["contracts"]
             item["taker_kelly_ev"] = f"{t_kelly['expected_ev_dollars']:+.2f}"
             item["taker_kelly_pct"] = t_kelly["kelly_pct"]
             item["default_stake"] = (
                 f"{m_kelly['stake_dollars']:.2f}"
-                if m_kelly["contracts"] >= 1 and m_kelly["stake_dollars"] >= Decimal("0.50")
+                if m_kelly["contracts"] >= 1 and m_kelly["stake_dollars"] > Decimal("0.00")
                 else "1.00"
             )
         else:
             fallback_stake = f"{kalshi_mod.MAX_ORDER_DOLLARS:.2f}"
             item["maker_kelly_stake"] = fallback_stake
+            item["maker_kelly_label"] = f"${fallback_stake}"
             item["maker_kelly_contracts"] = None
             item["maker_kelly_ev"] = None
             item["maker_kelly_pct"] = None
             item["taker_kelly_stake"] = fallback_stake
+            item["taker_kelly_label"] = f"${fallback_stake}"
             item["taker_kelly_contracts"] = None
             item["taker_kelly_ev"] = None
             item["taker_kelly_pct"] = None
@@ -235,6 +266,39 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
         item.pop("_dt_utc", None)
         item.pop("_local_date", None)
     return formatted
+
+
+def _edge_live_payload(e: dict[str, Any]) -> dict[str, Any]:
+    """Serialize dynamic edge fields for lightweight in-place DOM updates."""
+    ask_num = float(e["kalshi_ask"])
+    raw_maker = round(ask_num - 0.01, 2)
+    fallback_maker_price = raw_maker if raw_maker > 0.01 else 0.01
+    maker_price = float(
+        e["maker_price"] if e.get("maker_price") is not None else fallback_maker_price
+    )
+    maker_edge = (
+        float(e["maker_net_edge"]) * 100.0
+        if e.get("maker_net_edge") is not None
+        else (float(e["fair_prob"]) - maker_price) * 100.0
+    )
+    taker_edge = float(e["net_edge"]) * 100.0
+    return {
+        "bid": f"{float(e['kalshi_bid']):.2f}" if e["kalshi_bid"] is not None else "",
+        "ask": f"{ask_num:.2f}",
+        "fair": f"{float(e['fair_prob']):.4f}",
+        "fair_pct": f"{float(e['fair_prob']) * 100.0:.1f}%",
+        "maker_price": f"{maker_price:.2f}",
+        "maker_edge": f"{maker_edge:+.1f}",
+        "taker_edge": f"{taker_edge:+.1f}",
+        "maker_kelly": str(e.get("maker_kelly_stake") or ""),
+        "taker_kelly": str(e.get("taker_kelly_stake") or ""),
+        "maker_kelly_label": str(e.get("maker_kelly_label") or ""),
+        "taker_kelly_label": str(e.get("taker_kelly_label") or ""),
+        "maker_ev": str(e.get("maker_kelly_ev") or ""),
+        "taker_ev": str(e.get("taker_kelly_ev") or ""),
+        "event_rel": str(e.get("event_rel_display") or ""),
+        "book_source": str(e.get("book_source") or ""),
+    }
 
 
 def _history_context(
@@ -488,6 +552,22 @@ def edges_partial(
     )
 
 
+@app.get("/edges/live")
+def edges_live(edge_view: str = Query("open")):
+    active_edge_view = edge_view if edge_view in VALID_EDGE_VIEWS else "open"
+    edges = _format_edges(db.get_open_edges(status=active_edge_view))
+    edge_map: dict[str, dict[str, Any]] = {}
+    for e in edges:
+        edge_map[str(e["card_dom_id"])] = _edge_live_payload(e)
+    return JSONResponse(
+        {
+            "edge_view": active_edge_view,
+            "dismissed_count": db.count_active_dismissed_edges(),
+            "edges": edge_map,
+        }
+    )
+
+
 @app.post("/scan", response_class=HTMLResponse)
 def run_scan(
     request: Request,
@@ -659,6 +739,25 @@ def positions_partial(request: Request):
     )
 
 
+@app.get("/positions/live")
+def positions_live():
+    positions = kalshi_client.list_active_positions()
+    pos_map: dict[str, dict[str, Any]] = {}
+    for p in positions:
+        key = f"{p['ticker']}:{p['side']}"
+        pos_map[key] = {
+            "contracts": str(p.get("contracts") or ""),
+            "avg_price": str(p.get("avg_price") or ""),
+            "value": str(p.get("value") or ""),
+            "pnl": str(p.get("pnl") or ""),
+            "pnl_positive": bool(p.get("pnl_positive", True)),
+            "bid_cents": str(p.get("bid_cents") or "—"),
+            "ask_cents": str(p.get("ask_cents") or "—"),
+            "suggested_exit": str(p.get("suggested_exit") or ""),
+        }
+    return JSONResponse({"positions": pos_map})
+
+
 @app.post("/paper/sync", response_class=HTMLResponse)
 def sync_paper_positions(request: Request):
     if kalshi_mod.TRADING_MODE != "paper":
@@ -736,6 +835,24 @@ def orders_partial(request: Request):
         "partials/orders.html",
         {"orders": kalshi_client.list_resting_orders()},
     )
+
+
+@app.get("/orders/live")
+def orders_live():
+    orders = kalshi_client.list_resting_orders()
+    order_map: dict[str, dict[str, Any]] = {}
+    for o in orders:
+        oid = str(o.get("id") or "")
+        if not oid:
+            continue
+        order_map[oid] = {
+            "price": str(o.get("price") or ""),
+            "contracts": str(o.get("contracts") or ""),
+            "cost": str(o.get("cost") or ""),
+            "bid_cents": str(o.get("bid_cents") or "—"),
+            "ask_cents": str(o.get("ask_cents") or "—"),
+        }
+    return JSONResponse({"orders": order_map})
 
 
 @app.post("/orders/{order_id}/amend", response_class=HTMLResponse)

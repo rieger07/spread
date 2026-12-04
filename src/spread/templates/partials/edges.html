@@ -24,18 +24,23 @@
 {% set card_id = e.card_dom_id or (e.kalshi_ticker ~ '-' ~ (e.side or 'YES')) %}
 {% set side_label = e.side or 'YES' %}
 {% set raw_maker = (e.kalshi_ask - 0.01)|round(2) %}
-{% set maker_price = raw_maker if raw_maker > 0.01 else 0.01 %}
-{% set maker_edge = (e.fair_prob - maker_price) * 100 %}
+{% set maker_price = e.maker_price if e.maker_price is defined else (raw_maker if raw_maker > 0.01 else 0.01) %}
+{% set maker_edge = (e.maker_net_edge * 100) if e.maker_net_edge is defined else ((e.fair_prob - maker_price) * 100) %}
 {% set taker_edge = e.net_edge * 100 %}
 <div id="card-{{ card_id }}" data-ticker="{{ e.kalshi_ticker }}" data-side="{{ side_label }}"
     data-bid="{{ '%.2f'|format(e.kalshi_bid) if e.kalshi_bid is not none else '' }}"
     data-ask="{{ '%.2f'|format(e.kalshi_ask) }}"
-    data-fair="{{ '%.4f'|format(e.fair_prob) }}" data-taker-edge="{{ '%+.1f'|format(taker_edge) }}"
+    data-fair="{{ '%.4f'|format(e.fair_prob) }}"
+    data-fair-pct="{{ '%.1f'|format(e.fair_prob * 100) }}%"
+    data-taker-edge="{{ '%+.1f'|format(taker_edge) }}"
     data-maker-price="{{ '%.2f'|format(maker_price) }}" data-maker-edge="{{ '%+.1f'|format(maker_edge) }}"
     data-maker-kelly="{{ e.maker_kelly_stake or max_order }}"
     data-taker-kelly="{{ e.taker_kelly_stake or max_order }}"
+    data-maker-kelly-label="{{ e.maker_kelly_label or '' }}"
+    data-taker-kelly-label="{{ e.taker_kelly_label or '' }}"
     data-maker-ev="{{ e.maker_kelly_ev or '' }}"
     data-taker-ev="{{ e.taker_kelly_ev or '' }}"
+    data-book-source="{{ e.book_source }}"
     class="bg-zinc-900 border {{ 'border-zinc-800/80 opacity-90' if edge_view == 'dismissed' else 'border-zinc-800' }} rounded-xl p-4">
     <div class="flex items-start justify-between gap-2">
         <div>
@@ -60,7 +65,7 @@
             </div>
             <div class="flex flex-wrap items-center gap-2 mt-1">
                 <span class="text-xs font-mono text-zinc-400">{{ e.event_date_display }}</span>
-                <span
+                <span data-rel-val
                     class="text-[11px] font-mono px-1.5 py-0.5 rounded {{ 'bg-amber-950/70 text-amber-300 border border-amber-800/70' if e.is_long_lockup else 'bg-zinc-800/80 text-zinc-300' }}">
                     {{ e.event_rel_display }}
                 </span>
@@ -90,11 +95,11 @@
             </span>
             <span data-price-val class="text-zinc-100">{{ "%.0f"|format(maker_price * 100) }}¢</span>
         </div>
-        <div><span class="text-zinc-500 block">Fair Prob</span>{{ "%.1f"|format(e.fair_prob * 100) }}%</div>
+        <div><span class="text-zinc-500 block">Fair Prob</span><span data-fair-val>{{ "%.1f"|format(e.fair_prob * 100) }}%</span></div>
         <div>
             <span class="text-zinc-500 block">Kelly Size</span>
             <span data-kelly-val class="text-zinc-100">
-                {{ ('$' ~ e.maker_kelly_stake) if (e.maker_kelly_stake and (e.maker_kelly_stake|float) > 0) else 'Pass ($0.00)' }}
+                {{ e.maker_kelly_label or (('$' ~ e.maker_kelly_stake) if (e.maker_kelly_stake and (e.maker_kelly_stake|float) > 0) else 'Pass ($0.00)') }}
             </span>
             <span data-ev-val class="text-[10px] text-emerald-400 block">
                 {{ ('EV $' ~ e.maker_kelly_ev) if e.maker_kelly_ev else e.book_source }}
@@ -117,7 +122,7 @@
             </select>
             <div class="flex items-center gap-1">
                 <label class="text-xs text-zinc-400">$</label>
-                <input type="number" name="stake" step="0.01" min="0.50" max="{{ max_order }}" value="{{ e.default_stake or max_order }}"
+                <input type="number" name="stake" step="0.01" min="0.01" max="{{ max_order }}" value="{{ e.default_stake or max_order }}"
                     class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
             </div>
             <button type="submit"
@@ -125,9 +130,7 @@
                 Place Limit
             </button>
         </form>
-        <button type="button"
-            hx-get="/edges/{{ e.kalshi_ticker }}/book?side={{ side_label }}"
-            hx-target="#book-{{ card_id }}" hx-swap="innerHTML"
+        <button type="button" data-book-btn onclick="toggleBookDepth(this)"
             class="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-xs font-mono">
             Book Depth
         </button>

@@ -15,7 +15,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from spread import alerts, analytics, config, db, kalshi, paper, security, strategy
-from spread.app import app
+from spread.app import _sizing_context, app
 
 
 class Phase5Tests(unittest.TestCase):
@@ -35,6 +35,7 @@ class Phase5Tests(unittest.TestCase):
         self._orig_alerts_enabled = alerts.alert_manager.enabled
         self._orig_alert_provider = alerts.ALERT_PROVIDER
         self._orig_alert_url = alerts.ALERT_URL
+        self._orig_alert_token = alerts.ALERT_TOKEN
         self._orig_tg_token = alerts.ALERT_TELEGRAM_TOKEN
         self._orig_tg_chat = alerts.ALERT_TELEGRAM_CHAT_ID
         self._orig_alert_min = alerts.ALERT_MIN_EDGE
@@ -50,6 +51,7 @@ class Phase5Tests(unittest.TestCase):
         kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("10.00")
         kalshi.KELLY_FRACTION = 0.25
         kalshi.ENFORCE_TAKER_DEPTH = False
+        alerts.ALERT_TOKEN = ""
         kalshi.kalshi_client.invalidate_balance_cache()
         kalshi.kalshi_client._orderbook_cache.clear()
         kalshi.kalshi_client._shard_cache.clear()
@@ -69,6 +71,7 @@ class Phase5Tests(unittest.TestCase):
         alerts.alert_manager.enabled = self._orig_alerts_enabled
         alerts.ALERT_PROVIDER = self._orig_alert_provider
         alerts.ALERT_URL = self._orig_alert_url
+        alerts.ALERT_TOKEN = self._orig_alert_token
         alerts.ALERT_TELEGRAM_TOKEN = self._orig_tg_token
         alerts.ALERT_TELEGRAM_CHAT_ID = self._orig_tg_chat
         alerts.ALERT_MIN_EDGE = self._orig_alert_min
@@ -83,6 +86,7 @@ class Phase5Tests(unittest.TestCase):
                 "SPREAD_ALERTS_ENABLED": "true",
                 "SPREAD_ALERT_PROVIDER": "ntfy",
                 "SPREAD_ALERT_URL": "https://ntfy.sh/test-topic/",
+                "SPREAD_ALERT_TOKEN": "  tk_example_123  ",
                 "SPREAD_KELLY_FRACTION": "0.5",
                 "SPREAD_ENFORCE_TAKER_DEPTH": "true",
             }
@@ -90,6 +94,7 @@ class Phase5Tests(unittest.TestCase):
         self.assertTrue(s.alerts_enabled)
         self.assertEqual(s.alert_provider, "ntfy")
         self.assertEqual(s.alert_url, "https://ntfy.sh/test-topic")
+        self.assertEqual(s.alert_token, "tk_example_123")
         self.assertEqual(s.kelly_fraction, 0.5)
         self.assertTrue(s.enforce_taker_depth)
 
@@ -215,6 +220,49 @@ class Phase5Tests(unittest.TestCase):
         res = alerts.alert_manager.send_test_alert(http_client=bad_client)
         self.assertFalse(res["sent"])
         self.assertIn("network down", res["reason"])
+
+    def test_alert_token_auth_headers_and_no_secret_leak(self) -> None:
+        captured: list[dict[str, str]] = []
+
+        def _ok_handler(req: httpx.Request) -> httpx.Response:
+            captured.append(dict(req.headers))
+            return httpx.Response(200, json={"ok": True})
+
+        ok_client = httpx.Client(transport=httpx.MockTransport(_ok_handler))
+
+        alerts.alert_manager.enabled = True
+        alerts.ALERT_PROVIDER = "ntfy"
+        alerts.ALERT_URL = "https://ntfy.ironcladsystems.dev/spread"
+        alerts.ALERT_TOKEN = ""
+
+        res_no_token = alerts.alert_manager.send_test_alert(http_client=ok_client)
+        self.assertTrue(res_no_token["sent"])
+        self.assertNotIn("authorization", captured[-1])
+
+        alerts.ALERT_TOKEN = "tk_secret_abc"
+        res_bearer = alerts.alert_manager.send_test_alert(http_client=ok_client)
+        self.assertTrue(res_bearer["sent"])
+        self.assertEqual(captured[-1].get("authorization"), "Bearer tk_secret_abc")
+        self.assertNotIn("tk_secret_abc", str(alerts.alert_manager.status()))
+
+        alerts.ALERT_PROVIDER = "webhook"
+        alerts.ALERT_URL = "https://hooks.example.com/spread"
+        alerts.ALERT_TOKEN = "Basic dXNlcjpwYXNz"
+        res_basic = alerts.alert_manager.send_test_alert(http_client=ok_client)
+        self.assertTrue(res_basic["sent"])
+        self.assertEqual(captured[-1].get("authorization"), "Basic dXNlcjpwYXNz")
+
+        alerts.ALERT_PROVIDER = "ntfy"
+        alerts.ALERT_URL = "https://ntfy.ironcladsystems.dev/spread"
+        alerts.ALERT_TOKEN = "tk_secret_abc"
+
+        def _forbidden_handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, request=req, text="forbidden")
+
+        forbidden_client = httpx.Client(transport=httpx.MockTransport(_forbidden_handler))
+        res_err = alerts.alert_manager.send_test_alert(http_client=forbidden_client)
+        self.assertFalse(res_err["sent"])
+        self.assertNotIn("tk_secret_abc", alerts.alert_manager.last_error)
 
     def test_kelly_sizing_and_orderbook_depth_guard(self) -> None:
         # 58% fair @ $0.50 maker (0 fee): full Kelly = 0.08/0.50 = 16%, quarter Kelly = 4%
@@ -619,6 +667,17 @@ class Phase5Tests(unittest.TestCase):
             if f".{esc}" not in css and c not in ("dark",):
                 missing.append(c)
         self.assertEqual(missing, [])
+        for cls_name in (
+            ".val-flash-up",
+            ".val-flash-down",
+            ".val-flash-neutral",
+            ".card-flash-up",
+            ".card-flash-down",
+            ".card-flash-neutral",
+            "@keyframes val-flash-up",
+            "@keyframes card-flash-up",
+        ):
+            self.assertIn(cls_name, css)
 
     def test_github_actions_workflows_present_and_consistent(self) -> None:
         root = pathlib.Path(__file__).resolve().parent.parent
@@ -644,3 +703,170 @@ class Phase5Tests(unittest.TestCase):
         dep_yml = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
         for eco in ('"uv"', '"github-actions"', '"docker"', '"docker-compose"'):
             self.assertIn(eco, dep_yml)
+
+    def test_sports_maker_fee_bankroll_total_and_pass_reasons(self) -> None:
+        self.assertEqual(strategy.STRATEGIES["maker_1c_2pct"].maker_fee_rate, 0.0175)
+        self.assertEqual(
+            strategy.exact_kalshi_fee_dollars(Decimal("0.49"), 10, 0.0175),
+            Decimal("0.05"),
+        )
+        self.assertEqual(
+            strategy.exact_kalshi_fee_dollars(Decimal("0.28"), 1, 0.0175),
+            Decimal("0.01"),
+        )
+
+        # Below 1 contract explains raw stake vs contract price
+        small = strategy.compute_kelly_sizing(
+            fair_prob=0.312,
+            price=Decimal("0.28"),
+            bankroll=Decimal("22.16"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            max_order=Decimal("5.00"),
+        )
+        self.assertEqual(small["contracts"], 0)
+        self.assertEqual(small["capped_by"], "below_min_contract")
+        self.assertEqual(small["raw_stake_dollars"], Decimal("0.22"))
+        self.assertEqual(strategy.format_kelly_label(small, Decimal("0.28")), "Pass ($0.22 < 28¢)")
+
+        # Negative net edge -> Pass (no edge)
+        no_edge = strategy.compute_kelly_sizing(
+            fair_prob=0.48,
+            price=Decimal("0.49"),
+            bankroll=Decimal("50.00"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+        )
+        self.assertEqual(no_edge["capped_by"], "no_edge")
+        self.assertEqual(strategy.format_kelly_label(no_edge, Decimal("0.49")), "Pass (no edge)")
+
+        # Exact 1-contract ceil fee exceeds edge -> Pass (fee > edge)
+        fee_blocks = strategy.compute_kelly_sizing(
+            fair_prob=0.508,
+            price=Decimal("0.50"),
+            bankroll=Decimal("400.00"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            max_order=Decimal("5.00"),
+        )
+        self.assertEqual(fee_blocks["contracts"], 0)
+        self.assertEqual(fee_blocks["capped_by"], "fee_exceeds_edge")
+        self.assertEqual(
+            strategy.format_kelly_label(fee_blocks, Decimal("0.50")),
+            "Pass (fee > edge)",
+        )
+
+        # Cash reserve / daily cap pass reasons
+        reserve_cap = strategy.compute_kelly_sizing(
+            fair_prob=0.60,
+            price=Decimal("0.50"),
+            bankroll=Decimal("50.00"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            deployable_cash=Decimal("0.10"),
+        )
+        self.assertEqual(reserve_cap["capped_by"], "cash_reserve")
+        self.assertEqual(
+            strategy.format_kelly_label(reserve_cap, Decimal("0.50")),
+            "Pass (cash reserve)",
+        )
+        daily_cap = strategy.compute_kelly_sizing(
+            fair_prob=0.60,
+            price=Decimal("0.50"),
+            bankroll=Decimal("50.00"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            remaining_daily=Decimal("0.10"),
+        )
+        self.assertEqual(daily_cap["capped_by"], "daily_cap")
+        self.assertEqual(
+            strategy.format_kelly_label(daily_cap, Decimal("0.50")),
+            "Pass (daily cap)",
+        )
+
+        # _sizing_context() sums cash + portfolio for bankroll
+        with (
+            patch.object(
+                kalshi.kalshi_client,
+                "get_balance",
+                return_value={"cash": "21.16", "portfolio": "15.00", "configured": "true"},
+            ),
+            patch.object(
+                kalshi.kalshi_client,
+                "get_daily_spend_status",
+                return_value=(Decimal("0.00"), True),
+            ),
+        ):
+            ctx = _sizing_context()
+        self.assertEqual(ctx["bankroll"], Decimal("36.16"))
+        self.assertEqual(ctx["deployable_cash"], Decimal("11.16"))
+
+        # Live dashboard renders exact pass reason (0.25 Kelly) and sub-50c 1-contract stake (0.50 Kelly)
+        future = (datetime.now(UTC) + timedelta(hours=5)).isoformat()
+        now = datetime.now(UTC).isoformat()
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES ('KX-KELLY-SUB50', 'YES', 'NHL', 'ML', 'CHI @ STL', ?, 'Chicago Blackhawks', 0.29, 0.312, 0.015, 0.007, 'sharp (2 books)', 100, 'open', ?)
+                """,
+                (future, now),
+            )
+        db.PAPER_STARTING_CASH = Decimal("22.16")
+
+        with patch.dict(
+            os.environ,
+            {
+                "SPREAD_DISABLE_STREAM": "true",
+                "SPREAD_AUTH_MODE": "disabled",
+                "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                "SPREAD_COOKIE_SECURE": "false",
+            },
+        ):
+            with TestClient(app) as client:
+                kalshi.KELLY_FRACTION = 0.25
+                dash_q = client.get("/")
+                self.assertEqual(dash_q.status_code, 200)
+                self.assertIn("Pass ($0.22 &lt; 28¢)", dash_q.text)
+
+                kalshi.KELLY_FRACTION = 0.50
+                dash_h = client.get("/")
+                self.assertEqual(dash_h.status_code, 200)
+                self.assertIn("$0.28", dash_h.text)
+                self.assertIn('min="0.01"', dash_h.text)
+                self.assertIn('value="0.28"', dash_h.text)
+
+        # Execution guardrail enforces 0.0175 sports maker fee on 1-contract order
+        db.PAPER_STARTING_CASH = Decimal("100.00")
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES ('KX-MAKER-GUARD', 'YES', 'NBA', 'ML', 'PHI @ ATL', ?, 'Philadelphia 76ers', 0.50, 0.512, 0.018, -0.006, 'sharp', 100, 'open', ?)
+                """,
+                (future, now),
+            )
+        with patch.object(
+            kalshi.kalshi_client,
+            "get_live_market_quote",
+            return_value={
+                "bid": 0.48,
+                "ask": 0.50,
+                "no_bid": 0.50,
+                "no_ask": 0.52,
+                "title": "PHI @ ATL",
+                "subtitle": "Philadelphia",
+            },
+        ):
+            guard_res = kalshi.kalshi_client.place_guarded_order(
+                ticker="KX-MAKER-GUARD",
+                max_cost=Decimal("0.50"),
+                strategy_name="maker_1c_2pct",
+                side="YES",
+            )
+        self.assertFalse(guard_res["ok"])
+        self.assertIn("below", guard_res["error"])

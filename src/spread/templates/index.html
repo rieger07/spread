@@ -180,9 +180,122 @@
             }
         });
 
-        function updateEdgeCard(selectEl) {
+        const VALUE_FLASH_CLASSES = ["val-flash-up", "val-flash-down", "val-flash-neutral"];
+        const CARD_FLASH_CLASSES = ["card-flash-up", "card-flash-down", "card-flash-neutral"];
+
+        function normalizeText(str) {
+            return String(str || "").trim().replace(/\s+/g, " ");
+        }
+
+        function parseKellyStake(text) {
+            const t = normalizeText(text);
+            if (t.startsWith("Pass")) return 0;
+            if (t.startsWith("$")) return parseFloat(t.slice(1));
+            return NaN;
+        }
+
+        function parseEvValue(text) {
+            const m = normalizeText(text).match(/^EV\s*\$([-+]?\d+(?:\.\d+)?)/);
+            return m ? parseFloat(m[1]) : NaN;
+        }
+
+        function compareDirection(oldNum, newNum, lowerIsBetter = false) {
+            if (!Number.isFinite(oldNum) || !Number.isFinite(newNum) || oldNum === newNum) {
+                return "neutral";
+            }
+            return (lowerIsBetter ? newNum < oldNum : newNum > oldNum) ? "up" : "down";
+        }
+
+        function flashElement(el, direction = "neutral", isCard = false) {
+            if (!el) return;
+            const classes = isCard ? CARD_FLASH_CLASSES : VALUE_FLASH_CLASSES;
+            el.classList.remove(...classes);
+            if (el._flashTimer) {
+                clearTimeout(el._flashTimer);
+                el._flashTimer = null;
+            }
+            void el.offsetWidth;
+            const cls = (isCard ? "card-flash-" : "val-flash-") + (direction || "neutral");
+            el.classList.add(cls);
+            el._flashTimer = setTimeout(() => {
+                el.classList.remove(cls);
+                el._flashTimer = null;
+            }, isCard ? 1650 : 1450);
+        }
+
+        function readCardDisplayState(card) {
+            if (!card) return null;
+            const textOf = (sel) => {
+                const el = card.querySelector(sel);
+                return el ? normalizeText(el.textContent) : "";
+            };
+            const selectEl = card.querySelector("select[name='strategy_name']");
+            const stakeInput = card.querySelector("input[name='stake']");
+            return {
+                strategy: selectEl ? selectEl.value : "",
+                edgeText: textOf("[data-edge-val]"),
+                priceLabel: textOf("[data-price-label]"),
+                priceText: textOf("[data-price-val]"),
+                fairText: textOf("[data-fair-val]"),
+                kellyText: textOf("[data-kelly-val]"),
+                evText: textOf("[data-ev-val]"),
+                stakeVal: stakeInput ? stakeInput.value : "",
+            };
+        }
+
+        function flashCardDiff(card, prev, next) {
+            if (!card || !prev || !next) return false;
+            let anyChanged = false;
+            let edgeDir = null;
+            let priceDir = null;
+            let fairDir = null;
+            let kellyDir = null;
+            let evDir = null;
+
+            const mark = (sel, dir) => {
+                anyChanged = true;
+                flashElement(card.querySelector(sel), dir, false);
+            };
+
+            if (prev.edgeText && next.edgeText !== prev.edgeText) {
+                edgeDir = compareDirection(parseFloat(prev.edgeText), parseFloat(next.edgeText), false);
+                mark("[data-edge-val]", edgeDir);
+            }
+            if (prev.priceText && next.priceText !== prev.priceText) {
+                priceDir = compareDirection(parseFloat(prev.priceText), parseFloat(next.priceText), true);
+                mark("[data-price-val]", priceDir);
+            }
+            if (prev.priceLabel && next.priceLabel !== prev.priceLabel) {
+                mark("[data-price-label]", priceDir || "neutral");
+            }
+            if (prev.fairText && next.fairText !== prev.fairText) {
+                fairDir = compareDirection(parseFloat(prev.fairText), parseFloat(next.fairText), false);
+                mark("[data-fair-val]", fairDir);
+            }
+            if (prev.kellyText && next.kellyText !== prev.kellyText) {
+                kellyDir = compareDirection(parseKellyStake(prev.kellyText), parseKellyStake(next.kellyText), false);
+                mark("[data-kelly-val]", kellyDir);
+            }
+            if (prev.evText && next.evText !== prev.evText) {
+                evDir = compareDirection(parseEvValue(prev.evText), parseEvValue(next.evText), false);
+                mark("[data-ev-val]", evDir);
+            }
+            if (prev.stakeVal !== "" && next.stakeVal !== prev.stakeVal) {
+                const stakeDir = compareDirection(parseFloat(prev.stakeVal), parseFloat(next.stakeVal), false);
+                mark("input[name='stake']", stakeDir);
+            }
+
+            if (anyChanged) {
+                flashElement(card, edgeDir || priceDir || fairDir || kellyDir || evDir || "neutral", true);
+            }
+            return anyChanged;
+        }
+
+        function updateEdgeCard(selectEl, highlightChanges = false) {
+            if (!selectEl) return;
             const card = selectEl.closest("[id^='card-']");
             if (!card) return;
+            const prevState = highlightChanges ? readCardDisplayState(card) : null;
             const opt = selectEl.options[selectEl.selectedIndex];
             const isMaker = opt && opt.dataset.isMaker === "true";
 
@@ -190,6 +303,7 @@
             const edgeLabelEl = card.querySelector("[data-edge-label]");
             const priceLabelEl = card.querySelector("[data-price-label]");
             const priceValEl = card.querySelector("[data-price-val]");
+            const fairEl = card.querySelector("[data-fair-val]");
 
             const bidRaw = parseFloat(card.dataset.bid);
             const bidStr = Number.isFinite(bidRaw) ? `${Math.round(bidRaw * 100)}¢` : "—";
@@ -198,8 +312,20 @@
             const edgeStr = isMaker ? card.dataset.makerEdge : card.dataset.takerEdge;
             const edgeNum = parseFloat(edgeStr);
 
+            if (fairEl) {
+                if (card.dataset.fairPct) {
+                    fairEl.textContent = card.dataset.fairPct;
+                } else {
+                    const fairRaw = parseFloat(card.dataset.fair);
+                    if (Number.isFinite(fairRaw)) {
+                        fairEl.textContent = (fairRaw * 100).toFixed(1) + "%";
+                    }
+                }
+            }
+
             edgeValEl.textContent = edgeStr + "%";
-            edgeValEl.className = (edgeNum >= 0 ? "text-emerald-400" : "text-zinc-400") + " font-mono font-bold text-lg";
+            edgeValEl.classList.toggle("text-emerald-400", edgeNum >= 0);
+            edgeValEl.classList.toggle("text-zinc-400", edgeNum < 0);
             edgeLabelEl.textContent = isMaker ? "Maker Net Edge" : "Taker Net Edge";
             priceLabelEl.textContent = isMaker
                 ? `Maker Bid (${bidStr} / ${askCents}¢)`
@@ -207,20 +333,90 @@
             priceValEl.textContent = (isMaker ? makerCents : askCents) + "¢";
 
             const kellyStr = isMaker ? card.dataset.makerKelly : card.dataset.takerKelly;
+            const kellyLabel = isMaker ? card.dataset.makerKellyLabel : card.dataset.takerKellyLabel;
             const evStr = isMaker ? card.dataset.makerEv : card.dataset.takerEv;
             const kellyEl = card.querySelector("[data-kelly-val]");
             const evEl = card.querySelector("[data-ev-val]");
-            if (kellyEl && kellyStr) {
-                kellyEl.textContent = parseFloat(kellyStr) > 0 ? `$${kellyStr}` : "Pass ($0.00)";
+            if (kellyEl) {
+                if (kellyLabel) {
+                    kellyEl.textContent = kellyLabel;
+                } else if (kellyStr) {
+                    kellyEl.textContent = parseFloat(kellyStr) > 0 ? `$${kellyStr}` : "Pass ($0.00)";
+                }
             }
             if (evEl) {
-                evEl.textContent = evStr ? `EV $${evStr}` : "";
+                evEl.textContent = evStr ? `EV $${evStr}` : (card.dataset.bookSource || "");
             }
             const stakeInput = card.querySelector("input[name='stake']");
-            if (stakeInput && stakeInput.dataset.userEdited !== "true" && kellyStr) {
+            if (
+                stakeInput
+                && document.activeElement !== stakeInput
+                && stakeInput.dataset.userEdited !== "true"
+                && kellyStr
+            ) {
                 const numericKelly = parseFloat(kellyStr);
-                stakeInput.value = numericKelly >= 0.50 ? kellyStr : "1.00";
+                stakeInput.value = numericKelly > 0 ? kellyStr : "1.00";
             }
+            if (highlightChanges && prevState) {
+                flashCardDiff(card, prevState, readCardDisplayState(card));
+            }
+        }
+
+        async function loadBookDepthForCard(card, forceOpen = true) {
+            if (!card) return;
+            const cardId = card.id.slice(5);
+            const container = document.getElementById("book-" + cardId);
+            const btn = card.querySelector("[data-book-btn]");
+            if (!container || !card.dataset.ticker) return;
+            if (!forceOpen && container.dataset.open !== "true") return;
+
+            const ticker = encodeURIComponent(card.dataset.ticker);
+            const side = encodeURIComponent(card.dataset.side || "YES");
+            try {
+                const resp = await fetch(`/edges/${ticker}/book?side=${side}`, {
+                    credentials: "same-origin",
+                    headers: { "HX-Request": "true" },
+                });
+                if (resp.status === 401) {
+                    window.location.href = "/login";
+                    return;
+                }
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
+                }
+                container.innerHTML = await resp.text();
+                container.dataset.open = "true";
+                if (btn) btn.textContent = "Hide Depth";
+            } catch (_err) {
+                const errEl = document.createElement("div");
+                errEl.className = "mt-2.5 p-2.5 rounded-lg bg-zinc-950/60 border border-zinc-800 text-[11px] font-mono text-rose-300";
+                errEl.textContent = "Orderbook unavailable; retry shortly.";
+                container.replaceChildren(errEl);
+                container.dataset.open = "true";
+                if (btn) btn.textContent = "Hide Depth";
+            }
+        }
+
+        function toggleBookDepth(btn) {
+            if (!btn) return;
+            const card = btn.closest("[id^='card-']");
+            if (!card) return;
+            const container = document.getElementById("book-" + card.id.slice(5));
+            if (!container) return;
+            if (container.dataset.open === "true") {
+                container.innerHTML = "";
+                container.dataset.open = "false";
+                btn.textContent = "Book Depth";
+                return;
+            }
+            btn.textContent = "Loading...";
+            loadBookDepthForCard(card, true);
+        }
+
+        function refreshBookDepth(btn) {
+            if (!btn) return;
+            const card = btn.closest("[id^='card-']");
+            if (card) loadBookDepthForCard(card, true);
         }
 
         let _pendingConfirmIssue = null;
@@ -298,7 +494,13 @@
             return (btn && btn.dataset.edgeView) || "open";
         }
 
+        function hideEdgeLiveBanner() {
+            const banner = document.getElementById("edge-live-banner");
+            if (banner) banner.style.display = "none";
+        }
+
         function refreshEdgesList(sortMode, edgeView) {
+            hideEdgeLiveBanner();
             const target = document.getElementById("edge-list");
             if (!target || typeof htmx === "undefined") return;
             htmx.ajax("GET", `/edges?sort=${encodeURIComponent(sortMode)}&edge_view=${encodeURIComponent(edgeView)}`, {
@@ -306,6 +508,224 @@
                 swap: "innerHTML",
             });
         }
+
+        async function pollEdgesLive() {
+            const listEl = document.getElementById("edge-list");
+            if (!listEl) return;
+            const view = getCurrentEdgeView();
+            const resp = await fetch(`/edges/live?edge_view=${encodeURIComponent(view)}`, {
+                credentials: "same-origin",
+                headers: { "Accept": "application/json", "HX-Request": "true" },
+            });
+            if (resp.status === 401) {
+                window.location.href = "/login";
+                return;
+            }
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const currentList = document.getElementById("edge-list");
+            if (!currentList || getCurrentEdgeView() !== data.edge_view) return;
+
+            const dismissBtn = document.getElementById("toggle-dismissed-btn");
+            const dismissedCount = Number(data.dismissed_count || 0);
+            if (dismissBtn) {
+                dismissBtn.dataset.dismissedCount = String(dismissedCount);
+                if (dismissBtn.dataset.edgeView !== "dismissed") {
+                    dismissBtn.textContent = `View Dismissed (${dismissedCount})`;
+                }
+            }
+
+            const liveEdges = data.edges || {};
+            const cards = currentList.querySelectorAll("[id^='card-']");
+            const seenIds = new Set();
+            let removedCount = 0;
+
+            for (const card of cards) {
+                const cardId = card.id.slice(5);
+                seenIds.add(cardId);
+                const live = liveEdges[cardId];
+                if (live) {
+                    card.dataset.bid = live.bid ?? "";
+                    card.dataset.ask = live.ask ?? "";
+                    card.dataset.fair = live.fair ?? "";
+                    card.dataset.fairPct = live.fair_pct ?? "";
+                    card.dataset.makerPrice = live.maker_price ?? "";
+                    card.dataset.makerEdge = live.maker_edge ?? "";
+                    card.dataset.takerEdge = live.taker_edge ?? "";
+                    card.dataset.makerKelly = live.maker_kelly ?? "";
+                    card.dataset.takerKelly = live.taker_kelly ?? "";
+                    card.dataset.makerKellyLabel = live.maker_kelly_label ?? "";
+                    card.dataset.takerKellyLabel = live.taker_kelly_label ?? "";
+                    card.dataset.makerEv = live.maker_ev ?? "";
+                    card.dataset.takerEv = live.taker_ev ?? "";
+                    card.dataset.bookSource = live.book_source ?? "";
+                    const relEl = card.querySelector("[data-rel-val]");
+                    if (relEl && live.event_rel && relEl.textContent !== live.event_rel) {
+                        relEl.textContent = live.event_rel;
+                    }
+                    const selectEl = card.querySelector("select[name='strategy_name']");
+                    if (selectEl) updateEdgeCard(selectEl, true);
+                } else {
+                    removedCount += 1;
+                }
+            }
+
+            let addedCount = 0;
+            for (const id of Object.keys(liveEdges)) {
+                if (!seenIds.has(id)) addedCount += 1;
+            }
+
+            const banner = document.getElementById("edge-live-banner");
+            const bannerText = document.getElementById("edge-live-banner-text");
+            if (cards.length === 0 && addedCount > 0) {
+                refreshEdgesList(getCurrentSort(), view);
+            } else if (addedCount > 0 || removedCount > 0) {
+                const parts = [];
+                if (addedCount > 0) parts.push(`${addedCount} new lead(s) available`);
+                if (removedCount > 0) parts.push(`${removedCount} lead${removedCount === 1 ? "" : "s"} expired`);
+                const nextBanner = parts.join(" · ");
+                if (banner && bannerText) {
+                    const bannerChanged = banner.style.display === "none"
+                        || normalizeText(bannerText.textContent) !== nextBanner;
+                    bannerText.textContent = nextBanner;
+                    banner.style.display = "";
+                    if (bannerChanged) {
+                        flashElement(banner, "neutral", true);
+                    }
+                }
+            } else {
+                hideEdgeLiveBanner();
+            }
+        }
+
+        async function pollPositionsLive() {
+            const container = document.getElementById("active-positions");
+            if (!container) return;
+            const resp = await fetch("/positions/live", {
+                credentials: "same-origin",
+                headers: { "Accept": "application/json", "HX-Request": "true" },
+            });
+            if (resp.status === 401) {
+                window.location.href = "/login";
+                return;
+            }
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const currentContainer = document.getElementById("active-positions");
+            if (!currentContainer) return;
+
+            const livePos = data.positions || {};
+            const cards = currentContainer.querySelectorAll("[data-pos-key]");
+            const seenKeys = new Set();
+            let structuralChange = false;
+
+            for (const card of cards) {
+                const key = card.dataset.posKey || "";
+                seenKeys.add(key);
+                const p = livePos[key];
+                if (!p) {
+                    structuralChange = true;
+                    continue;
+                }
+                const sumEl = card.querySelector("[data-pos-summary]");
+                if (sumEl) sumEl.textContent = `${p.contracts}x @ $${p.avg_price}`;
+                const valEl = card.querySelector("[data-pos-value]");
+                if (valEl) valEl.textContent = `$${p.value}`;
+                const pnlEl = card.querySelector("[data-pos-pnl]");
+                if (pnlEl) {
+                    pnlEl.textContent = p.pnl;
+                    pnlEl.className = "font-semibold ml-1.5 " + (p.pnl_positive ? "text-emerald-400" : "text-rose-400");
+                }
+                const bidEl = card.querySelector("[data-pos-bid]");
+                if (bidEl) bidEl.textContent = p.bid_cents;
+                const askEl = card.querySelector("[data-pos-ask]");
+                if (askEl) askEl.textContent = p.ask_cents;
+            }
+
+            for (const key of Object.keys(livePos)) {
+                if (!seenKeys.has(key)) {
+                    structuralChange = true;
+                    break;
+                }
+            }
+            if (structuralChange && !isEditingContainer("active-positions") && typeof htmx !== "undefined") {
+                htmx.ajax("GET", "/positions", { target: "#active-positions", swap: "innerHTML" });
+            }
+        }
+
+        async function pollOrdersLive() {
+            const container = document.getElementById("open-orders");
+            if (!container) return;
+            const resp = await fetch("/orders/live", {
+                credentials: "same-origin",
+                headers: { "Accept": "application/json", "HX-Request": "true" },
+            });
+            if (resp.status === 401) {
+                window.location.href = "/login";
+                return;
+            }
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const currentContainer = document.getElementById("open-orders");
+            if (!currentContainer) return;
+
+            const liveOrders = data.orders || {};
+            const cards = currentContainer.querySelectorAll("[data-order-id]");
+            const seenIds = new Set();
+            let structuralChange = false;
+
+            for (const card of cards) {
+                const oid = card.dataset.orderId || "";
+                seenIds.add(oid);
+                const o = liveOrders[oid];
+                if (!o) {
+                    structuralChange = true;
+                    continue;
+                }
+                const sumEl = card.querySelector("[data-order-summary]");
+                if (sumEl) sumEl.textContent = `${o.contracts}x @ $${o.price} ($${o.cost})`;
+                const bidEl = card.querySelector("[data-order-bid]");
+                if (bidEl) bidEl.textContent = o.bid_cents;
+                const askEl = card.querySelector("[data-order-ask]");
+                if (askEl) askEl.textContent = o.ask_cents;
+            }
+
+            for (const oid of Object.keys(liveOrders)) {
+                if (!seenIds.has(oid)) {
+                    structuralChange = true;
+                    break;
+                }
+            }
+            if (structuralChange && !isEditingContainer("open-orders") && typeof htmx !== "undefined") {
+                htmx.ajax("GET", "/orders", { target: "#open-orders", swap: "innerHTML" });
+            }
+        }
+
+        let _livePollInFlight = false;
+        async function runLivePollTick() {
+            if (document.visibilityState && document.visibilityState !== "visible") return;
+            if (_livePollInFlight) return;
+            _livePollInFlight = true;
+            try {
+                if (document.getElementById("edge-list")) {
+                    await pollEdgesLive();
+                } else if (document.getElementById("active-positions")) {
+                    await pollPositionsLive();
+                } else if (document.getElementById("open-orders")) {
+                    await pollOrdersLive();
+                }
+            } catch (_err) {
+                // Keep existing DOM intact on transient poll errors
+            } finally {
+                _livePollInFlight = false;
+            }
+        }
+        setInterval(runLivePollTick, 10000);
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                runLivePollTick();
+            }
+        });
 
         function selectLeadSort(mode) {
             document.querySelectorAll("[data-sort-btn]").forEach((btn) => {
@@ -339,6 +759,56 @@
             window.history.replaceState({}, "", url);
             refreshEdgesList(getCurrentSort(), nextView);
         }
+
+        let _preSwapEdgeSnapshot = null;
+        document.addEventListener("htmx:beforeSwap", (evt) => {
+            const target = (evt.detail && evt.detail.target) || evt.target;
+            const targetId = target ? target.id : "";
+            if (targetId !== "edge-list" && targetId !== "view-content") return;
+
+            const requestPath = (evt.detail && evt.detail.pathInfo && evt.detail.pathInfo.requestPath) || "";
+            const isEdgeRefresh = requestPath === "/scan"
+                || requestPath === "/edges"
+                || requestPath.startsWith("/edges?");
+            if (evt.detail && evt.detail.shouldSwap !== false && isEdgeRefresh) {
+                const snap = new Map();
+                document.querySelectorAll("#edge-list [id^='card-']").forEach((card) => {
+                    const state = readCardDisplayState(card);
+                    if (state) snap.set(card.id, state);
+                });
+                _preSwapEdgeSnapshot = snap.size > 0 ? snap : null;
+            } else {
+                _preSwapEdgeSnapshot = null;
+            }
+        });
+
+        document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = (evt.detail && evt.detail.target) || evt.target;
+            const targetId = target ? target.id : "";
+            if ((targetId === "edge-list" || targetId === "view-content") && _preSwapEdgeSnapshot) {
+                const snapshot = _preSwapEdgeSnapshot;
+                _preSwapEdgeSnapshot = null;
+                document.querySelectorAll("#edge-list [id^='card-']").forEach((card) => {
+                    const prev = snapshot.get(card.id);
+                    if (!prev) return;
+                    const next = readCardDisplayState(card);
+                    if (!next) return;
+                    if (prev.strategy && next.strategy && prev.strategy !== next.strategy) return;
+                    flashCardDiff(card, prev, next);
+                });
+                return;
+            }
+            if (targetId === "edge-list" || targetId === "view-content") {
+                _preSwapEdgeSnapshot = null;
+            }
+        });
+
+        document.addEventListener("htmx:responseError", () => {
+            _preSwapEdgeSnapshot = null;
+        });
+        document.addEventListener("htmx:sendError", () => {
+            _preSwapEdgeSnapshot = null;
+        });
     </script>
 </body>
 

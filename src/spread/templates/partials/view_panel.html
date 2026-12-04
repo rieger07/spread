@@ -7,7 +7,7 @@
             Refresh
         </button>
     </div>
-    <div id="active-positions" hx-get="/positions" hx-trigger="every 10s[!isEditingContainer('active-positions')]">
+    <div id="active-positions" data-live-poll="positions">
         {% include "partials/positions.html" %}
     </div>
 </section>
@@ -19,7 +19,7 @@
             Refresh
         </button>
     </div>
-    <div id="open-orders" hx-get="/orders" hx-trigger="every 10s[!isEditingContainer('open-orders')]">
+    <div id="open-orders" data-live-poll="orders">
         {% include "partials/orders.html" %}
     </div>
 </section>
@@ -50,8 +50,15 @@
         </button>
     </div>
 </div>
-<div id="edge-list" hx-get="/edges" hx-trigger="every 15s[!isEditingContainer('edge-list')]"
-    hx-vals='js:{sort: getCurrentSort(), edge_view: getCurrentEdgeView()}' class="space-y-3">
+<div id="edge-live-banner" style="display:none"
+    class="mb-3 px-3 py-2 rounded-lg bg-indigo-950 border border-indigo-800 text-xs font-mono text-indigo-200 flex items-center justify-between gap-2">
+    <span id="edge-live-banner-text"></span>
+    <button type="button" onclick="refreshEdgesList(getCurrentSort(), getCurrentEdgeView())"
+        class="text-xs text-indigo-300 hover:text-indigo-200 underline">
+        Refresh Leads
+    </button>
+</div>
+<div id="edge-list" data-live-poll="edges" class="space-y-3">
     {% include "partials/edges.html" %}
 </div>
 {% endif %}

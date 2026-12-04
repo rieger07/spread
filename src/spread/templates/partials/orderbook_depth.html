@@ -8,7 +8,13 @@
             <strong class="{{ 'text-amber-300' if top_ask_contracts < 5 else 'text-emerald-300' }}">{{ top_ask_contracts }}</strong>
             · Top-3 Ask Liq: <strong class="text-zinc-200">${{ ask_depth_dollars }}</strong>
         </span>
-        <span class="text-[10px] text-zinc-500">{{ ticker }}</span>
+        <div class="flex items-center gap-2">
+            <span class="text-[10px] text-zinc-500">{{ ticker }}</span>
+            <button type="button" onclick="refreshBookDepth(this)"
+                class="text-[10px] text-indigo-400 hover:text-indigo-300 underline">
+                Refresh
+            </button>
+        </div>
     </div>
     <div class="grid grid-cols-2 gap-3">
         <div>

@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 ALERTS_ENABLED = settings.alerts_enabled
 ALERT_PROVIDER = settings.alert_provider
 ALERT_URL = settings.alert_url
+ALERT_TOKEN = settings.alert_token
 ALERT_TELEGRAM_TOKEN = settings.alert_telegram_token
 ALERT_TELEGRAM_CHAT_ID = settings.alert_telegram_chat_id
 ALERT_MIN_EDGE = settings.alert_min_edge
@@ -33,6 +34,13 @@ def _parse_iso(raw: str | None) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
+def _auth_header_value(token: str) -> str:
+    raw = token.strip()
+    if raw.lower().startswith(("bearer ", "basic ")):
+        return raw
+    return f"Bearer {raw}"
+
+
 class AlertManager:
     """Manage push alert state, deduplication/cooldown, and provider delivery."""
 
@@ -45,6 +53,7 @@ class AlertManager:
         return {
             "provider": str(ALERT_PROVIDER or "").strip().lower(),
             "url": str(ALERT_URL or "").strip(),
+            "token": str(ALERT_TOKEN or "").strip(),
             "telegram_token": str(ALERT_TELEGRAM_TOKEN or "").strip(),
             "telegram_chat_id": str(ALERT_TELEGRAM_CHAT_ID or "").strip(),
         }
@@ -123,14 +132,17 @@ class AlertManager:
 
         try:
             if prov == "ntfy":
+                ntfy_headers: dict[str, str] = {
+                    "Title": title,
+                    "Priority": "default",
+                    "Tags": "chart_with_upwards_trend",
+                }
+                if cfg["token"]:
+                    ntfy_headers["Authorization"] = _auth_header_value(cfg["token"])
                 resp = client.post(
                     cfg["url"],
                     content=body.encode("utf-8"),
-                    headers={
-                        "Title": title,
-                        "Priority": "default",
-                        "Tags": "chart_with_upwards_trend",
-                    },
+                    headers=ntfy_headers,
                 )
             elif prov == "discord":
                 resp = client.post(
@@ -147,6 +159,9 @@ class AlertManager:
                     },
                 )
             elif prov == "webhook":
+                webhook_headers: dict[str, str] = {}
+                if cfg["token"]:
+                    webhook_headers["Authorization"] = _auth_header_value(cfg["token"])
                 resp = client.post(
                     cfg["url"],
                     json={
@@ -156,6 +171,7 @@ class AlertManager:
                         "metadata": metadata or {},
                         "sent_at": sent_at,
                     },
+                    headers=webhook_headers or None,
                 )
             else:
                 raise ValueError(f"Unsupported alert provider: {prov!r}")
