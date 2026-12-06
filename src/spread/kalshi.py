@@ -2012,7 +2012,29 @@ class KalshiClient:
             strategy_name="auto_scalp",
             live_quote_override=quote,
         )
-        return res if res.get("ok") else None
+        if not res.get("ok"):
+            try:
+                from spread.alerts import alert_manager
+
+                err_msg = str(res.get("error", "unknown error"))
+                alert_manager.notify_safety_event(
+                    "auto_scalp_error",
+                    f"[{mode.upper()}] Auto-Scalp Failed: {side} {ticker}",
+                    f"Failed to submit post-only take-profit sell on {ticker}: {err_msg}",
+                    priority="high",
+                    dedup_key=f"safety:auto_scalp_err:{mode.lower()}:{ticker}:{side}",
+                    cooldown_minutes=15,
+                    metadata={
+                        "mode": mode.lower(),
+                        "ticker": ticker,
+                        "side": side,
+                        "error": err_msg,
+                    },
+                )
+            except Exception:
+                pass
+            return None
+        return res
 
     def place_guarded_order(
         self,

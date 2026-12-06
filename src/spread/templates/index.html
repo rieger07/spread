@@ -144,6 +144,12 @@
         </div>
     </dialog>
 
+    <!-- Alerts Configuration Modal -->
+    <dialog id="alerts-config-modal"
+        class="bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-2xl p-5 max-w-lg w-full max-h-[85vh] overflow-y-auto backdrop:bg-black/75">
+        <div id="alerts-config-body"></div>
+    </dialog>
+
     <script>
         function updateScanEstimate() {
             const sports = document.querySelectorAll('#scan-form input[name="sports"]:checked').length;
@@ -492,6 +498,42 @@
             document.getElementById("prod-confirm-modal")?.close();
             if (fn) fn();
         });
+
+        async function openAlertsConfigModal() {
+            const modal = document.getElementById("alerts-config-modal");
+            const bodyEl = document.getElementById("alerts-config-body");
+            if (!modal || !bodyEl) return;
+            bodyEl.innerHTML = '<div class="text-xs font-mono text-zinc-400 py-4 text-center">Loading alert settings...</div>';
+            if (typeof modal.showModal === "function") {
+                modal.showModal();
+            }
+            try {
+                const resp = await fetch("/alerts/config", {
+                    credentials: "same-origin",
+                    headers: { "HX-Request": "true" },
+                });
+                if (resp.status === 401) {
+                    window.location.href = "/login";
+                    return;
+                }
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
+                }
+                bodyEl.innerHTML = await resp.text();
+                if (typeof htmx !== "undefined") {
+                    htmx.process(bodyEl);
+                }
+            } catch (_err) {
+                const errEl = document.createElement("div");
+                errEl.className = "p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs font-mono text-rose-300";
+                errEl.textContent = "Failed to load alert settings.";
+                bodyEl.replaceChildren(errEl);
+            }
+        }
+
+        function closeAlertsConfigModal() {
+            document.getElementById("alerts-config-modal")?.close();
+        }
 
         function fillMakerExitForm(btn, price) {
             if (!btn) return;

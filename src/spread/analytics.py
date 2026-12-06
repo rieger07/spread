@@ -15,7 +15,7 @@ from typing import Any
 
 from spread import db
 from spread.alerts import alert_manager
-from spread.strategy import format_fee_dollars
+from spread.strategy import format_contracts, format_fee_dollars
 
 TEXT_CSV_COLUMNS = (
     "ticker",
@@ -173,6 +173,14 @@ def sync_prod_settlements(
                     "expired",
                 ):
                     db.mark_order_canceled(s_order_id)
+                    alert_manager.notify_external_cancel(
+                        "prod",
+                        s_order_id,
+                        s_ticker,
+                        str(srow["side"] or "yes").upper(),
+                        "SELL",
+                        s_status,
+                    )
                     canceled_count += 1
                     s_handled = True
                 elif s_fill > Decimal("0.00") and (
@@ -200,6 +208,14 @@ def sync_prod_settlements(
                         pnl_dollars=f"{pnl:.2f}" if pnl is not None else None,
                         executed_at=now,
                         fee_dollars=format_fee_dollars(exit_fee),
+                    )
+                    alert_manager.notify_fill(
+                        "prod",
+                        s_order_id,
+                        s_ticker,
+                        f"SELL {sell_side}",
+                        f"{sell_price:.2f}",
+                        format_contracts(s_fill),
                     )
                     filled_count += 1
                     s_handled = True
@@ -236,6 +252,14 @@ def sync_prod_settlements(
                     "expired",
                 ):
                     db.mark_order_canceled(order_id)
+                    alert_manager.notify_external_cancel(
+                        "prod",
+                        order_id,
+                        ticker,
+                        str(row["side"] or "yes").upper(),
+                        "BUY",
+                        ord_status,
+                    )
                     canceled_count += 1
                     continue
                 if fill_count > Decimal("0.00"):
@@ -265,6 +289,14 @@ def sync_prod_settlements(
                             f"{cost:.2f}",
                             fee_dollars=format_fee_dollars(fee),
                         )
+                    alert_manager.notify_fill(
+                        "prod",
+                        order_id,
+                        ticker,
+                        str(row["side"] or "yes").upper(),
+                        str(row["price_dollars"]),
+                        format_contracts(fill_count),
+                    )
                 elif ord_status == "resting":
                     continue
 

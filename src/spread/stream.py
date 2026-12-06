@@ -296,6 +296,15 @@ async def _process_ws_payload(
                 bid=final_bid,
                 updated_at=datetime.now(UTC).isoformat(),
             )
+            try:
+                await asyncio.to_thread(
+                    alert_manager.notify_ws_edge_spike,
+                    ticker,
+                    final_bid,
+                    final_ask,
+                )
+            except Exception as exc:
+                logger.warning("WS edge spike alert failed for %s: %s", ticker, exc)
             if kalshi_mod.TRADING_MODE == "paper":
                 await asyncio.to_thread(
                     paper.try_fill_resting_paper_orders_for_quote,
@@ -460,6 +469,64 @@ class StreamController:
 
     def __init__(self) -> None:
         self._task: asyncio.Task | None = None
+        self._disconnected_since: datetime | None = None
+        self._outage_alerted: bool = False
+        self._disconnect_count: int = 0
+
+    def record_connected(self, now: datetime | None = None) -> bool:
+        ref_now = now or datetime.now(UTC)
+        was_outage = self._outage_alerted
+        disconnected_since = self._disconnected_since
+        disconnect_count = self._disconnect_count
+        self._disconnected_since = None
+        self._outage_alerted = False
+        self._disconnect_count = 0
+        if not was_outage:
+            return False
+        down_secs = (
+            max(0, int((ref_now - disconnected_since).total_seconds()))
+            if disconnected_since is not None
+            else 0
+        )
+        try:
+            return alert_manager.notify_system_event(
+                "ws_recovery",
+                "Kalshi WS Reconnected",
+                f"Kalshi WebSocket stream recovered after {down_secs}s ({disconnect_count} disconnect(s)).",
+                priority="low",
+                dedup_key=None,
+                metadata={
+                    "down_seconds": down_secs,
+                    "disconnect_count": disconnect_count,
+                },
+            )
+        except Exception:
+            return False
+
+    def record_disconnect(self, reason: str, now: datetime | None = None) -> bool:
+        ref_now = now or datetime.now(UTC)
+        if self._disconnected_since is None:
+            self._disconnected_since = ref_now
+        self._disconnect_count += 1
+        down_secs = (ref_now - self._disconnected_since).total_seconds()
+        if (
+            not self._outage_alerted
+            and down_secs >= float(alert_manager.get_ws_outage_seconds())
+        ):
+            self._outage_alerted = True
+            try:
+                return alert_manager.notify_system_event(
+                    "ws_outage",
+                    "Kalshi WS Outage",
+                    f"Kalshi WebSocket stream disconnected for {int(down_secs)}s ({self._disconnect_count} attempt(s)): {reason}",
+                    priority="high",
+                    dedup_key="sys:ws_outage",
+                    cooldown_minutes=30,
+                    metadata={"down_seconds": int(down_secs), "reason": reason},
+                )
+            except Exception:
+                return False
+        return False
 
     async def _ws_loop(self) -> None:
         while True:
@@ -476,6 +543,7 @@ class StreamController:
                         "Connected to Kalshi WS (prod feed, mode=%s)",
                         kalshi_mod.TRADING_MODE,
                     )
+                    await asyncio.to_thread(self.record_connected)
                     subscribed: set[str] = set()
                     ticker_sid: int | None = None
                     msg_id = 1
@@ -518,6 +586,7 @@ class StreamController:
                 raise
             except Exception as exc:
                 logger.warning("Kalshi WS disconnected (%s); reconnecting in 5s", exc)
+                await asyncio.to_thread(self.record_disconnect, str(exc))
                 if kalshi_mod.MM_ENABLED:
                     await asyncio.to_thread(
                         mm_engine.on_ws_disconnect, kalshi_mod.TRADING_MODE

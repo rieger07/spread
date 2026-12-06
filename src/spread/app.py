@@ -1,5 +1,6 @@
 import hmac
 import logging
+import os
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,7 @@ from fastapi.templating import Jinja2Templates
 
 import spread.kalshi as kalshi_mod
 from spread import analytics, db, options, pairs, paper
-from spread.alerts import alert_manager
+from spread.alerts import ALERT_CATEGORIES, alert_manager
 from spread.config import configure_logging, settings
 from spread.kalshi import (
     build_kalshi_market_url,
@@ -31,6 +32,7 @@ from spread.security import (
     create_session_token,
     get_auth_settings,
     get_client_ip,
+    get_effective_client_ip,
     login_rate_limiter,
     verify_password,
     verify_payload,
@@ -44,7 +46,7 @@ from spread.strategy import (
     kalshi_fee_per_contract,
 )
 from spread.stream import stream_controller
-from spread.watcher import watcher_controller
+from spread.watcher import pair_watcher_controller, watcher_controller
 
 logger = logging.getLogger(__name__)
 
@@ -52,16 +54,32 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     configure_logging()
-    for warning in settings.validate_startup():
+    startup_warnings = settings.validate_startup()
+    for warning in startup_warnings:
         logger.warning(warning)
     db.init_db()
+    alert_manager.load_preferences()
     stream_controller.start()
     watcher_controller.start()
+    pair_watcher_controller.start()
     paper_sim_controller.start()
+    disable_stream = os.getenv(
+        "SPREAD_DISABLE_STREAM",
+        "true" if settings.disable_stream else "false",
+    ).lower() in ("1", "true", "yes")
+    if not disable_stream:
+        try:
+            alert_manager.notify_startup(
+                mode=kalshi_mod.TRADING_MODE,
+                warnings=startup_warnings,
+            )
+        except Exception as exc:
+            logger.warning("Startup notification failed: %s", exc)
     try:
         yield
     finally:
         await paper_sim_controller.stop()
+        await pair_watcher_controller.stop()
         await watcher_controller.stop()
         await stream_controller.stop()
 
@@ -980,7 +998,20 @@ def login_submit(
         )
 
     client_ip = get_client_ip(request)
+    display_ip = get_effective_client_ip(request)
     if login_rate_limiter.is_limited(client_ip):
+        try:
+            alert_manager.notify_security_event(
+                "login_lockout",
+                "Login Rate Limit Triggered",
+                f"IP {display_ip} locked out after repeated failed logins.",
+                priority="urgent",
+                dedup_key=f"sec:lockout:{display_ip}",
+                cooldown_minutes=15,
+                metadata={"ip": display_ip},
+            )
+        except Exception:
+            pass
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -993,6 +1024,20 @@ def login_submit(
 
     if not verify_password(password, settings.password_hash):
         login_rate_limiter.record_failure(client_ip)
+        fails = login_rate_limiter.failure_count(client_ip)
+        if fails >= alert_manager.get_login_failure_threshold():
+            try:
+                alert_manager.notify_security_event(
+                    "login_failures",
+                    f"Repeated Failed Logins ({fails}x)",
+                    f"{fails} failed login attempts from {display_ip}.",
+                    priority="high",
+                    dedup_key=f"sec:failures:{display_ip}",
+                    cooldown_minutes=15,
+                    metadata={"ip": display_ip, "failures": fails},
+                )
+            except Exception:
+                pass
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -1004,6 +1049,19 @@ def login_submit(
         )
 
     login_rate_limiter.reset(client_ip)
+    try:
+        if db.record_known_login_ip(display_ip):
+            alert_manager.notify_security_event(
+                "new_ip_login",
+                "New IP Login Detected",
+                f"Admin login succeeded from unrecognized IP {display_ip}.",
+                priority="high",
+                dedup_key=f"sec:new_ip:{display_ip}",
+                cooldown_minutes=60,
+                metadata={"ip": display_ip},
+            )
+    except Exception:
+        pass
     session_token = create_session_token(settings)
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie(
@@ -1894,6 +1952,99 @@ def test_alert_route(request: Request):
         request,
         "partials/alerts_toggle.html",
         {"alerts": alert_manager.status(), "test_flash": flash, "test_ok": bool(res.get("sent"))},
+    )
+
+
+def _alerts_config_context(
+    *,
+    save_flash: str | None = None,
+    save_ok: bool = True,
+    oob_alerts_toggle: bool = False,
+    submitted: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ctx = alert_manager.preferences_context()
+    pw = pair_watcher_controller.status()
+    if submitted is not None:
+        ctx["enabled"] = bool(submitted.get("enabled", ctx["enabled"]))
+        pw["enabled"] = bool(submitted.get("pair_watcher_enabled", pw["enabled"]))
+        for cat in ctx["categories"]:
+            ck = f"cat_{cat['key']}"
+            if ck in submitted:
+                cat["enabled"] = bool(submitted[ck])
+        for fld in (
+            "min_edge_pct",
+            "ws_max_fair_age_mins",
+            "pair_min_ev_pct",
+            "pair_min_volume",
+            "pair_max_spread_cents",
+            "pair_max_lockup_hours",
+            "quiet_hours",
+        ):
+            if fld in submitted and submitted[fld] is not None:
+                ctx[fld] = submitted[fld]
+    return {
+        **ctx,
+        "pair_watcher": pw,
+        "alerts": ctx["status"],
+        "save_flash": save_flash,
+        "save_ok": save_ok,
+        "oob_alerts_toggle": oob_alerts_toggle,
+    }
+
+
+@app.get("/alerts/config", response_class=HTMLResponse)
+def get_alerts_config(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "partials/alerts_config.html",
+        _alerts_config_context(),
+    )
+
+
+@app.post("/alerts/config", response_class=HTMLResponse)
+async def save_alerts_config(request: Request):
+    form = await request.form()
+    payload: dict[str, Any] = {
+        "enabled": "enabled" in form,
+        "pair_watcher_enabled": "pair_watcher_enabled" in form,
+    }
+    for cat in ALERT_CATEGORIES:
+        ckey = f"cat_{cat['key']}"
+        payload[ckey] = ckey in form
+    for fld in (
+        "min_edge_pct",
+        "ws_max_fair_age_mins",
+        "pair_min_ev_pct",
+        "pair_min_volume",
+        "pair_max_spread_cents",
+        "pair_max_lockup_hours",
+        "quiet_hours",
+    ):
+        if fld in form:
+            payload[fld] = str(form.get(fld) or "")
+
+    try:
+        alert_manager.update_preferences(payload)
+    except ValueError as exc:
+        return templates.TemplateResponse(
+            request,
+            "partials/alerts_config.html",
+            _alerts_config_context(
+                save_flash=str(exc),
+                save_ok=False,
+                oob_alerts_toggle=False,
+                submitted=payload,
+            ),
+        )
+
+    return templates.TemplateResponse(
+        request,
+        "partials/alerts_config.html",
+        _alerts_config_context(
+            save_flash="Saved!",
+            save_ok=True,
+            oob_alerts_toggle=True,
+        ),
     )
 
 

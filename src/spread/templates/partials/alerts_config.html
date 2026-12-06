@@ -1,0 +1,136 @@
+<form id="alerts-config-form" hx-post="/alerts/config" hx-target="#alerts-config-body" hx-swap="innerHTML" class="space-y-3">
+    <div class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+        <div>
+            <h3 class="text-sm font-semibold">Alert Preferences</h3>
+            <p class="text-[11px] font-mono text-zinc-400">
+                Provider: <span class="text-zinc-200">{{ alerts.provider or 'unconfigured' }}</span>
+                · {{ 'Configured' if alerts.configured else 'Missing .env config' }}
+            </p>
+        </div>
+        <button type="button" onclick="closeAlertsConfigModal()"
+            class="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300">
+            Close
+        </button>
+    </div>
+
+    {% if alerts.last_error %}
+    <div class="p-2 rounded-lg bg-red-950/60 border border-red-800 text-[11px] font-mono text-rose-300">
+        Last error: {{ alerts.last_error }}
+    </div>
+    {% endif %}
+
+    {% if save_flash %}
+    <div class="p-2 rounded-lg border text-[11px] font-mono {{ 'bg-emerald-950/60 border-emerald-700 text-emerald-200' if save_ok else 'bg-red-950/60 border-red-800 text-rose-300' }}">
+        {{ save_flash }}
+    </div>
+    {% endif %}
+
+    <div class="grid grid-cols-2 gap-2">
+        <label class="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-950/80 border border-zinc-800 cursor-pointer">
+            <div>
+                <div class="text-xs font-medium text-zinc-100">Master Alerts</div>
+                <div class="text-[10px] font-mono text-zinc-400">Outbound push delivery</div>
+            </div>
+            <input type="checkbox" name="enabled" value="true" {{ 'checked' if enabled else '' }}
+                class="accent-emerald-500 rounded" />
+        </label>
+        <label class="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-950/80 border border-zinc-800 cursor-pointer">
+            <div>
+                <div class="text-xs font-medium text-zinc-100">0-Cr Pair Watcher</div>
+                <div class="text-[10px] font-mono text-zinc-400">
+                    {{ 'Active' if pair_watcher.enabled else 'Off' }} ({{ pair_watcher.interval_seconds }}s)
+                </div>
+            </div>
+            <input type="checkbox" name="pair_watcher_enabled" value="true" {{ 'checked' if pair_watcher.enabled else '' }}
+                class="accent-indigo-500 rounded" />
+        </label>
+    </div>
+
+    {% if pair_watcher.last_summary %}
+    <div class="text-[10px] font-mono text-zinc-400 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+        Pair Watcher: {{ pair_watcher.last_summary }}
+    </div>
+    {% endif %}
+
+    <div class="space-y-1.5">
+        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-400">Categories</div>
+        <div class="grid grid-cols-2 gap-2">
+            {% for cat in categories %}
+            {% set prio = cat.default_priority %}
+            {% set badge_cls = 'bg-rose-950 text-rose-300 border-rose-800' if prio == 'urgent' else ('bg-amber-950 text-amber-300 border-amber-800' if prio == 'high' else ('bg-indigo-950 text-indigo-300 border-indigo-800' if prio == 'default' else 'bg-zinc-800 text-zinc-400 border-zinc-700')) %}
+            <label class="flex items-start justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-800 cursor-pointer hover:border-zinc-700">
+                <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1">
+                        <span class="text-xs font-medium text-zinc-200">{{ cat.label }}</span>
+                        <span class="text-[10px] font-mono px-1 rounded border {{ badge_cls }}">{{ prio }}</span>
+                    </div>
+                    <div class="text-[10px] text-zinc-400 mt-0.5">{{ cat.description }}</div>
+                </div>
+                <input type="checkbox" name="cat_{{ cat.key }}" value="true" {{ 'checked' if cat.enabled else '' }}
+                    class="accent-indigo-500 rounded mt-0.5 shrink-0" />
+            </label>
+            {% endfor %}
+        </div>
+    </div>
+
+    <div class="space-y-2 border-t border-zinc-800 pt-2">
+        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-400">Thresholds &amp; Quiet Hours</div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Min Maker Edge (%)</span>
+                <input type="number" step="0.1" min="0.1" max="99" name="min_edge_pct" value="{{ min_edge_pct }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">WS Fair Age (mins)</span>
+                <input type="number" step="1" min="1" max="1440" name="ws_max_fair_age_mins" value="{{ ws_max_fair_age_mins }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Pair Min EV (%)</span>
+                <input type="number" step="0.5" min="0" max="99" name="pair_min_ev_pct" value="{{ pair_min_ev_pct }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Pair Min Volume</span>
+                <input type="number" step="10" min="0" name="pair_min_volume" value="{{ pair_min_volume }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Pair Max Spread (¢)</span>
+                <input type="number" step="0.5" min="0" name="pair_max_spread_cents" value="{{ pair_max_spread_cents }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Pair Max Lockup (h)</span>
+                <input type="number" step="1" min="0" name="pair_max_lockup_hours" value="{{ pair_max_lockup_hours }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+        </div>
+        <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs">
+            <div>
+                <div class="text-zinc-300 text-[11px]">Quiet Hours (ET, HH:MM-HH:MM)</div>
+                <div class="text-[10px] text-zinc-500">Suppresses low/default overnight; high/urgent still deliver</div>
+            </div>
+            <input type="text" name="quiet_hours" value="{{ quiet_hours }}" placeholder="23:00-07:00"
+                class="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+        </label>
+    </div>
+
+    <div class="flex items-center justify-end gap-2 pt-1">
+        <button type="button" onclick="closeAlertsConfigModal()"
+            class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200">
+            Cancel
+        </button>
+        <button type="submit"
+            class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white">
+            Save Settings
+        </button>
+    </div>
+</form>
+
+{% if oob_alerts_toggle %}
+{% with oob=true %}
+{% include "partials/alerts_toggle.html" %}
+{% endwith %}
+{% endif %}

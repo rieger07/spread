@@ -363,7 +363,17 @@ def settle_paper_markets(
 class PaperSimController:
     def __init__(self) -> None:
         self.poll_seconds = settings.paper_poll_seconds
+        self.consecutive_errors: int = 0
         self._task: asyncio.Task | None = None
+
+    def record_loop_error(self, exc: Exception) -> bool:
+        self.consecutive_errors += 1
+        try:
+            return alert_manager.notify_loop_error(
+                "paper_sim", "Lifecycle Sync", self.consecutive_errors, str(exc)
+            )
+        except Exception:
+            return False
 
     async def _loop(self) -> None:
         from spread import kalshi as kalshi_mod
@@ -378,11 +388,13 @@ class PaperSimController:
                         analytics.capture_pregame_closing_lines, "prod"
                     )
                     await asyncio.to_thread(analytics.sync_prod_settlements)
+                self.consecutive_errors = 0
                 await asyncio.sleep(self.poll_seconds)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Lifecycle sync cycle failed: %s", exc)
+                await asyncio.to_thread(self.record_loop_error, exc)
                 await asyncio.sleep(30)
 
     def start(self) -> None:

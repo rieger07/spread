@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -129,6 +130,27 @@ def _normalize_url(raw: str | None, default: str, name: str) -> str:
     return value
 
 
+_QUIET_HOURS_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$")
+
+
+def validate_quiet_hours(raw: str | None) -> str:
+    """Validate optional HH:MM-HH:MM quiet-hours window; empty string disables."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    match = _QUIET_HOURS_RE.match(text)
+    if not match:
+        raise ValueError(
+            f"SPREAD_ALERT_QUIET_HOURS must be HH:MM-HH:MM (got {text!r})"
+        )
+    h1, m1, h2, m2 = (int(g) for g in match.groups())
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59):
+        raise ValueError(
+            f"SPREAD_ALERT_QUIET_HOURS contains invalid hour/minute (got {text!r})"
+        )
+    return f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}"
+
+
 @dataclass(frozen=True)
 class Settings:
     """Validated application settings loaded from environment variables."""
@@ -181,6 +203,27 @@ class Settings:
     alert_min_edge: float
     alert_cooldown_minutes: int
     alert_rearm_delta: float
+    alert_cat_edges: bool
+    alert_cat_ws_edges: bool
+    alert_cat_pairs: bool
+    alert_cat_fills: bool
+    alert_cat_settlements: bool
+    alert_cat_safety: bool
+    alert_cat_system: bool
+    alert_cat_security: bool
+    alert_cat_quota: bool
+    alert_ws_max_fair_age_mins: int
+    alert_quiet_hours: str
+    alert_ws_outage_seconds: int
+    alert_loop_error_threshold: int
+    alert_login_failure_threshold: int
+    pair_watcher_enabled: bool
+    pair_watcher_interval_seconds: int
+    alert_pair_min_ev: float
+    alert_pair_min_volume: float
+    alert_pair_max_spread_cents: float
+    alert_pair_max_lockup_hours: float
+    alert_pair_rearm_delta: float
 
     kelly_fraction: float
     enforce_taker_depth: bool
@@ -466,6 +509,91 @@ def load_settings(
         min_value=0.0,
         max_value=0.99,
     )
+    alert_cat_edges = _parse_bool(source.get("SPREAD_ALERT_EDGES_ENABLED"), True)
+    alert_cat_ws_edges = _parse_bool(source.get("SPREAD_ALERT_WS_EDGES_ENABLED"), True)
+    alert_cat_pairs = _parse_bool(source.get("SPREAD_ALERT_PAIRS_ENABLED"), True)
+    alert_cat_fills = _parse_bool(source.get("SPREAD_ALERT_FILLS_ENABLED"), True)
+    alert_cat_settlements = _parse_bool(
+        source.get("SPREAD_ALERT_SETTLEMENTS_ENABLED"), True
+    )
+    alert_cat_safety = _parse_bool(source.get("SPREAD_ALERT_SAFETY_ENABLED"), True)
+    alert_cat_system = _parse_bool(source.get("SPREAD_ALERT_SYSTEM_ENABLED"), True)
+    alert_cat_security = _parse_bool(source.get("SPREAD_ALERT_SECURITY_ENABLED"), True)
+    alert_cat_quota = _parse_bool(source.get("SPREAD_ALERT_QUOTA_ENABLED"), True)
+    alert_ws_max_fair_age_mins = _parse_int(
+        source.get("SPREAD_ALERT_WS_MAX_FAIR_AGE_MINS"),
+        "SPREAD_ALERT_WS_MAX_FAIR_AGE_MINS",
+        30,
+        min_value=1,
+        max_value=1440,
+    )
+    alert_quiet_hours = validate_quiet_hours(source.get("SPREAD_ALERT_QUIET_HOURS"))
+    alert_ws_outage_seconds = _parse_int(
+        source.get("SPREAD_ALERT_WS_OUTAGE_SECONDS"),
+        "SPREAD_ALERT_WS_OUTAGE_SECONDS",
+        60,
+        min_value=10,
+        max_value=3600,
+    )
+    alert_loop_error_threshold = _parse_int(
+        source.get("SPREAD_ALERT_LOOP_ERROR_THRESHOLD"),
+        "SPREAD_ALERT_LOOP_ERROR_THRESHOLD",
+        3,
+        min_value=1,
+        max_value=100,
+    )
+    alert_login_failure_threshold = _parse_int(
+        source.get("SPREAD_ALERT_LOGIN_FAILURE_THRESHOLD"),
+        "SPREAD_ALERT_LOGIN_FAILURE_THRESHOLD",
+        5,
+        min_value=1,
+        max_value=50,
+    )
+    pair_watcher_enabled = _parse_bool(
+        source.get("SPREAD_PAIR_WATCHER_ENABLED"),
+        False,
+    )
+    pair_watcher_interval_seconds = max(
+        30,
+        _parse_int(
+            source.get("SPREAD_PAIR_WATCHER_INTERVAL_SECONDS"),
+            "SPREAD_PAIR_WATCHER_INTERVAL_SECONDS",
+            300,
+            min_value=1,
+        ),
+    )
+    alert_pair_min_ev = _parse_float(
+        source.get("SPREAD_ALERT_PAIR_MIN_EV"),
+        "SPREAD_ALERT_PAIR_MIN_EV",
+        0.03,
+        min_value=0.0,
+        max_value=0.99,
+    )
+    alert_pair_min_volume = _parse_float(
+        source.get("SPREAD_ALERT_PAIR_MIN_VOLUME"),
+        "SPREAD_ALERT_PAIR_MIN_VOLUME",
+        50.0,
+        min_value=0.0,
+    )
+    alert_pair_max_spread_cents = _parse_float(
+        source.get("SPREAD_ALERT_PAIR_MAX_SPREAD_CENTS"),
+        "SPREAD_ALERT_PAIR_MAX_SPREAD_CENTS",
+        10.0,
+        min_value=0.0,
+    )
+    alert_pair_max_lockup_hours = _parse_float(
+        source.get("SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS"),
+        "SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS",
+        168.0,
+        min_value=0.0,
+    )
+    alert_pair_rearm_delta = _parse_float(
+        source.get("SPREAD_ALERT_PAIR_REARM_DELTA"),
+        "SPREAD_ALERT_PAIR_REARM_DELTA",
+        0.02,
+        min_value=0.0,
+        max_value=0.99,
+    )
 
     kelly_fraction = _parse_float(
         source.get("SPREAD_KELLY_FRACTION"),
@@ -630,6 +758,27 @@ def load_settings(
         alert_min_edge=alert_min_edge,
         alert_cooldown_minutes=alert_cooldown_minutes,
         alert_rearm_delta=alert_rearm_delta,
+        alert_cat_edges=alert_cat_edges,
+        alert_cat_ws_edges=alert_cat_ws_edges,
+        alert_cat_pairs=alert_cat_pairs,
+        alert_cat_fills=alert_cat_fills,
+        alert_cat_settlements=alert_cat_settlements,
+        alert_cat_safety=alert_cat_safety,
+        alert_cat_system=alert_cat_system,
+        alert_cat_security=alert_cat_security,
+        alert_cat_quota=alert_cat_quota,
+        alert_ws_max_fair_age_mins=alert_ws_max_fair_age_mins,
+        alert_quiet_hours=alert_quiet_hours,
+        alert_ws_outage_seconds=alert_ws_outage_seconds,
+        alert_loop_error_threshold=alert_loop_error_threshold,
+        alert_login_failure_threshold=alert_login_failure_threshold,
+        pair_watcher_enabled=pair_watcher_enabled,
+        pair_watcher_interval_seconds=pair_watcher_interval_seconds,
+        alert_pair_min_ev=alert_pair_min_ev,
+        alert_pair_min_volume=alert_pair_min_volume,
+        alert_pair_max_spread_cents=alert_pair_max_spread_cents,
+        alert_pair_max_lockup_hours=alert_pair_max_lockup_hours,
+        alert_pair_rearm_delta=alert_pair_rearm_delta,
         kelly_fraction=kelly_fraction,
         enforce_taker_depth=enforce_taker_depth,
         allow_fractional_contracts=allow_fractional_contracts,

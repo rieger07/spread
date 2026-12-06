@@ -62,7 +62,7 @@ Single-owner Kalshi vs. sportsbook edge scanner, live orderbook streamer, paper 
 
 ## Outbound Push Alerts
 
-Configure `SPREAD_ALERTS_ENABLED=true` with `SPREAD_ALERT_PROVIDER` (`ntfy`, `discord`, `telegram`, or `webhook`) and toggle/test from the dashboard header:
+Configure `SPREAD_ALERTS_ENABLED=true` with `SPREAD_ALERT_PROVIDER` (`ntfy`, `discord`, `telegram`, or `webhook`) and toggle, test, or customize categories/thresholds from the dashboard header (`Alerts` / `Config` / `Test`):
 
 ```ini
 SPREAD_ALERTS_ENABLED=true
@@ -72,9 +72,20 @@ SPREAD_ALERT_URL=https://ntfy.sh/your-private-spread-topic
 SPREAD_ALERT_MIN_EDGE=0.035
 SPREAD_ALERT_COOLDOWN_MINUTES=60
 SPREAD_ALERT_REARM_DELTA=0.02
+# Optional quiet hours (ET, HH:MM-HH:MM) — suppresses low/default, bypassed by high/urgent
+SPREAD_ALERT_QUIET_HOURS=
+# Optional background 0-credit Kalshi Pair Watcher
+SPREAD_PAIR_WATCHER_ENABLED=false
+SPREAD_ALERT_PAIR_MIN_EV=0.03
+SPREAD_ALERT_PAIR_MIN_VOLUME=50
+SPREAD_ALERT_PAIR_MAX_SPREAD_CENTS=10
+SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS=168
 ```
 
-- Deduplicates edge alerts by `(kalshi_ticker, side)` with cooldown and edge-improvement re-arm, sends one-shot notifications on fills and settlements, and warns at `80%` / `100%` daily or monthly Odds API quota usage.
+- **Priority Tiers (`urgent`, `high`, `default`, `low`):** Mapped across `ntfy` (`Priority` + contextual `Tags`), Discord, Telegram, and JSON webhooks. High/urgent alerts bypass optional quiet hours.
+- **Trading & Execution:** Watcher directional edges (deduplicated by `(kalshi_ticker, side)` with cooldown/re-arm), live WebSocket edge spikes (guarded by `SPREAD_ALERT_WS_MAX_FAIR_AGE_MINS` freshness), 0-credit Pair Watcher alerts (strict taker/maker arbs + liquid `+EV` middles/condors), paper/prod fills (both WS and REST settlement sync), external cancels, settlements, and 80%/100% Odds API quota warnings.
+- **Safety, System Health & Security:** Market Maker daily-loss halts (`urgent`), WS-disconnect quote cancels, prod gate blocks, auto-scalp/MM order placement failures, prolonged Kalshi WS outages + recovery (`SPREAD_ALERT_WS_OUTAGE_SECONDS`), repeated background loop failures (`SPREAD_ALERT_LOOP_ERROR_THRESHOLD`), startup notices, login lockouts/failures (`SPREAD_ALERT_LOGIN_FAILURE_THRESHOLD`), and unrecognized IP logins.
+- **Dashboard Config Modal (`GET/POST /alerts/config`):** Persists per-category toggles, thresholds, quiet hours, and the 0-credit Pair Watcher toggle in SQLite (`alert_preferences`) across restarts.
 
 ## Performance Analytics, Trade Journal & Pre-Game CLV
 

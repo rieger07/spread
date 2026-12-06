@@ -167,6 +167,18 @@ def init_db() -> None:
                 sent_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS alert_preferences (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS known_login_ips (
+                ip TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pair_opportunities (
                 pair_key TEXT PRIMARY KEY,
                 pair_type TEXT NOT NULL,
@@ -574,6 +586,21 @@ def get_open_edges(status: str = "open") -> list[sqlite3.Row]:
             ORDER BY net_edge DESC
             """,
             (target_status, now),
+        ).fetchall()
+
+
+def get_open_edges_for_ticker(
+    ticker: str, now_iso: str | None = None
+) -> list[sqlite3.Row]:
+    ref_now = now_iso or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        return conn.execute(
+            """
+            SELECT * FROM edges
+            WHERE kalshi_ticker = ? AND status = 'open' AND commence_time > ?
+            ORDER BY side ASC
+            """,
+            (ticker, ref_now),
         ).fetchall()
 
 
@@ -2399,6 +2426,62 @@ def record_alert_log(
             """,
             (dedup_key, event_type, last_edge, now),
         )
+
+
+def get_alert_preferences() -> dict[str, str]:
+    """Return persisted alert preference overrides from SQLite."""
+    try:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT key, value FROM alert_preferences").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def set_alert_preferences(
+    updates: dict[str, str], updated_at: str | None = None
+) -> None:
+    """Persist alert preference key/value overrides in SQLite."""
+    if not updates:
+        return
+    now = updated_at or datetime.now(UTC).isoformat()
+    rows = [(str(k), str(v), now) for k, v in updates.items()]
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO alert_preferences (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+
+
+def record_known_login_ip(ip: str, seen_at: str | None = None) -> bool:
+    """Record an authenticated admin login IP; return True if newly seen."""
+    norm_ip = str(ip or "").strip() or "unknown"
+    now = seen_at or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT ip FROM known_login_ips WHERE ip = ?",
+            (norm_ip,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO known_login_ips (ip, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?)
+                """,
+                (norm_ip, now, now),
+            )
+            return True
+        conn.execute(
+            "UPDATE known_login_ips SET last_seen_at = ? WHERE ip = ?",
+            (now, norm_ip),
+        )
+        return False
 
 
 def get_prod_orders(

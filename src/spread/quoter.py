@@ -11,6 +11,7 @@ from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from spread import analytics, db
+from spread.alerts import alert_manager
 from spread.strategy import (
     KALSHI_SPORTS_MAKER_FEE_COEFF,
     exact_kalshi_fee_dollars,
@@ -658,6 +659,22 @@ class MarketMakerEngine:
                 f"Daily MM loss limit breached (${daily_pnl:.2f} <= -${max_loss:.2f})"
             )
             self.cancel_all_mm_quotes(mode, reason=self.halted_reason)
+            try:
+                alert_manager.notify_safety_event(
+                    "mm_daily_loss",
+                    f"[{mode.upper()}] MM Daily Loss Halt",
+                    self.halted_reason,
+                    priority="urgent",
+                    dedup_key=f"safety:mm_daily_loss:{mode}:{utc_date}",
+                    cooldown_minutes=0,
+                    metadata={
+                        "mode": mode,
+                        "daily_pnl": f"{daily_pnl:.2f}",
+                        "max_loss": f"{max_loss:.2f}",
+                    },
+                )
+            except Exception:
+                pass
             return True, daily_pnl
         return False, daily_pnl
 
@@ -705,7 +722,21 @@ class MarketMakerEngine:
 
         eff_mode = (mode or kalshi_mod.TRADING_MODE).strip().lower()
         self.tracker.clear()
-        return self.cancel_all_mm_quotes(eff_mode, reason="ws_disconnect")
+        canceled = self.cancel_all_mm_quotes(eff_mode, reason="ws_disconnect")
+        if canceled > 0:
+            try:
+                alert_manager.notify_safety_event(
+                    "mm_ws_disconnect",
+                    f"[{eff_mode.upper()}] MM Quotes Canceled (WS Disconnect)",
+                    f"Canceled {canceled} resting MM quote(s) due to Kalshi WS disconnect.",
+                    priority="high",
+                    dedup_key=f"safety:mm_ws_disconnect:{eff_mode}",
+                    cooldown_minutes=5,
+                    metadata={"mode": eff_mode, "canceled": canceled},
+                )
+            except Exception:
+                pass
+        return canceled
 
     def _resolve_sharp_edge_for_ticker(
         self, ticker: str
@@ -783,6 +814,18 @@ class MarketMakerEngine:
             gate_ok, gate_err = self.check_prod_go_live_gate()
             if not gate_ok:
                 canceled = self.cancel_all_mm_quotes(eff_mode, reason="prod_gate_unmet")
+                try:
+                    alert_manager.notify_safety_event(
+                        "mm_prod_gate",
+                        "[PROD] MM Blocked by Go-Live Gate",
+                        gate_err or "Prod go-live gate not met",
+                        priority="high",
+                        dedup_key=f"safety:mm_prod_gate:{ref_now.strftime('%Y-%m-%d')}",
+                        cooldown_minutes=60,
+                        metadata={"ticker": ticker, "canceled": canceled},
+                    )
+                except Exception:
+                    pass
                 return {
                     "action": "blocked_prod_gate",
                     "ticker": ticker,
@@ -977,7 +1020,25 @@ class MarketMakerEngine:
             if place_res.get("ok"):
                 placed.append(side_name)
             else:
-                errors.append(f"{side_name}: {place_res.get('error', 'failed')}")
+                err_msg = str(place_res.get("error", "failed"))
+                errors.append(f"{side_name}: {err_msg}")
+                try:
+                    alert_manager.notify_safety_event(
+                        "mm_order_error",
+                        f"[{eff_mode.upper()}] MM Quote Failed: {side_name} {ticker}",
+                        f"Failed to place {side_name} MM quote on {ticker}: {err_msg}",
+                        priority="high",
+                        dedup_key=f"safety:mm_order_err:{eff_mode}:{ticker}:{side_name}",
+                        cooldown_minutes=15,
+                        metadata={
+                            "mode": eff_mode,
+                            "ticker": ticker,
+                            "side": side_name,
+                            "error": err_msg,
+                        },
+                    )
+                except Exception:
+                    pass
 
         return {
             "action": "quoted",

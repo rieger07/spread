@@ -2,6 +2,7 @@ import base64
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -110,6 +111,9 @@ class LoginRateLimiter:
     def reset(self, ip: str) -> None:
         self._attempts.pop(ip, None)
 
+    def failure_count(self, ip: str) -> int:
+        return len(self._prune(ip, time.monotonic()))
+
 
 login_rate_limiter = LoginRateLimiter()
 
@@ -176,6 +180,22 @@ def get_auth_settings() -> AuthSettings:
 
 def get_client_ip(request: Request) -> str:
     return request.client.host if request.client and request.client.host else "unknown"
+
+
+def get_effective_client_ip(request: Request) -> str:
+    """Resolve client IP, honoring X-Forwarded-For only from loopback/private proxies."""
+    peer = get_client_ip(request)
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff and peer != "unknown":
+        try:
+            addr = ipaddress.ip_address(peer)
+            if addr.is_loopback or addr.is_private:
+                forwarded = xff.split(",", 1)[0].strip()
+                if forwarded:
+                    return forwarded
+        except ValueError:
+            pass
+    return peer
 
 
 def _add_security_headers(response: Response) -> Response:
