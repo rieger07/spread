@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import spread.kalshi as kalshi_mod
-from spread import analytics, db, pairs, paper
+from spread import analytics, db, options, pairs, paper
 from spread.alerts import alert_manager
 from spread.config import configure_logging, settings
 from spread.kalshi import (
@@ -90,11 +90,14 @@ VALID_PAIR_FILTERS = {
     "strict_taker",
     "strict_arb",
     "middles",
+    "condors",
     "ml_parity",
     "positive_ev",
 }
-VALID_PAIR_SORTS = {"ev", "date_ev", "date", "taker"}
+VALID_PAIR_SORTS = {"ev", "date_ev", "date", "taker", "rr", "volume", "delta_neutral"}
 VALID_PAIR_MAX_HOURS = {"", "24", "48", "168"}
+VALID_PAIR_MIN_VOLUMES = {"", "50", "250", "1000"}
+VALID_PAIR_MAX_SPREADS = {"", "2", "5", "10"}
 VALID_HISTORY_SECTIONS = {"overview", "diagnostics", "monthly", "journal"}
 VALID_DATE_RANGES = {"30d", "90d", "ytd", "1y", "all"}
 VALID_HISTORY_MODES = {"prod", "paper", "combined"}
@@ -364,6 +367,20 @@ def _parse_pair_max_hours(raw: str) -> tuple[str, int | None]:
     return "", None
 
 
+def _parse_pair_min_volume(raw: str) -> tuple[str, float | None]:
+    cleaned = str(raw or "").strip()
+    if cleaned and cleaned in VALID_PAIR_MIN_VOLUMES:
+        return cleaned, float(cleaned)
+    return "", None
+
+
+def _parse_pair_max_spread(raw: str) -> tuple[str, float | None]:
+    cleaned = str(raw or "").strip()
+    if cleaned and cleaned in VALID_PAIR_MAX_SPREADS:
+        return cleaned, float(cleaned)
+    return "", None
+
+
 def _normalize_pair_sport(raw: str) -> str:
     cleaned = str(raw or "").strip().upper()
     valid = {label for _, label in ALL_SPORTS}
@@ -377,6 +394,8 @@ def _format_pairs(
     pair_max_hours: int | None = None,
     pair_sport: str = "",
     pair_sort: str = "ev",
+    pair_min_volume: float | None = None,
+    pair_max_spread: float | None = None,
 ) -> list[dict[str, Any]]:
     if not rows:
         return []
@@ -430,7 +449,10 @@ def _format_pairs(
         if active_filter == "middles" and ptype not in (
             "ml_spread_middle",
             "spread_ladder_middle",
+            "spread_condor",
         ):
+            continue
+        if active_filter == "condors" and ptype != "spread_condor":
             continue
         if active_filter == "ml_parity" and ptype != "ml_parity":
             continue
@@ -440,15 +462,56 @@ def _format_pairs(
         ):
             continue
 
+        min_vol = float(item.get("min_volume") or 0.0)
+        max_sp_c = float(item.get("max_spread_cents") or 0.0)
+        if pair_min_volume is not None and min_vol < pair_min_volume:
+            continue
+        if pair_max_spread is not None and max_sp_c > pair_max_spread:
+            continue
+
         mlabel_low = str(item.get("middle_label") or "").lower()
         if ptype == "ml_parity":
-            item["pair_type_badge"] = "ML Parity"
+            item["pair_type_badge"] = "Box / Arb"
+        elif ptype == "spread_condor":
+            item["pair_type_badge"] = "Long Condor"
         elif ptype == "ml_spread_middle":
-            item["pair_type_badge"] = "1-Pt Middle"
+            item["pair_type_badge"] = "Long Pin (1-Pt)"
         elif "key #" in mlabel_low or "key margin" in mlabel_low:
-            item["pair_type_badge"] = "Key # Middle"
+            item["pair_type_badge"] = "Long Pin · Key #"
         else:
-            item["pair_type_badge"] = "Spread Middle"
+            item["pair_type_badge"] = "Long Pin / Butterfly"
+
+        item["min_volume_display"] = options.format_compact_number(min_vol)
+        item["leg1_volume_display"] = options.format_compact_number(
+            float(item.get("leg1_volume") or 0.0)
+        )
+        item["leg2_volume_display"] = options.format_compact_number(
+            float(item.get("leg2_volume") or 0.0)
+        )
+        min_oi = min(
+            float(item.get("leg1_open_interest") or 0.0),
+            float(item.get("leg2_open_interest") or 0.0),
+        )
+        item["min_oi_display"] = options.format_compact_number(min_oi)
+        item["max_spread_cents"] = round(max_sp_c, 1)
+        strat_delta = float(item.get("strategy_delta") or 0.0)
+        strat_gamma = float(item.get("strategy_gamma") or 0.0)
+        item["strategy_delta"] = round(strat_delta, 2)
+        item["strategy_gamma"] = round(strat_gamma, 2)
+        item["is_delta_neutral"] = abs(strat_delta) <= 0.75
+        item["lockup_display"] = options.format_lockup_hours(hours_to_start)
+        ann_roc = item.get("annualized_roc")
+        item["annualized_roc_display"] = (
+            f"{float(ann_roc):+.0f}% ann" if ann_roc is not None else "—"
+        )
+        rr_val = item.get("rr_ratio")
+        if item["is_strict_maker_arb"] or item["is_strict_taker_arb"]:
+            item["rr_display"] = "ARB"
+        elif rr_val is not None and float(rr_val) > 0:
+            rr_f = float(rr_val)
+            item["rr_display"] = f"{rr_f:.1f}:1" if rr_f < 100 else f"{rr_f:.0f}:1"
+        else:
+            item["rr_display"] = "—"
 
         item["maker_total_cost_display"] = f"${float(item['maker_total_cost']):.2f}"
         item["maker_total_fee_display"] = (
@@ -547,6 +610,32 @@ def _format_pairs(
                 x["_dt_utc"],
             )
         )
+    elif active_sort == "rr":
+        formatted.sort(
+            key=lambda x: (
+                -int(x["is_strict_taker_arb"]),
+                -int(x["is_strict_maker_arb"]),
+                -(float(x["rr_ratio"]) if x.get("rr_ratio") is not None else -1.0),
+                -float(x["maker_middle_ev"]),
+                x["_dt_utc"],
+            )
+        )
+    elif active_sort == "volume":
+        formatted.sort(
+            key=lambda x: (
+                -float(x.get("min_volume") or 0.0),
+                -float(x["maker_middle_ev"]),
+                x["_dt_utc"],
+            )
+        )
+    elif active_sort == "delta_neutral":
+        formatted.sort(
+            key=lambda x: (
+                abs(float(x.get("strategy_delta") or 0.0)),
+                -float(x["maker_middle_ev"]),
+                x["_dt_utc"],
+            )
+        )
     else:
         formatted.sort(
             key=lambda x: (
@@ -570,10 +659,14 @@ def _pairs_context(
     pair_max_hours: str = "",
     pair_sport: str = "",
     pair_sort: str = "ev",
+    pair_min_volume: str = "",
+    pair_max_spread: str = "",
 ) -> dict[str, Any]:
     active_pair_view = pair_view if pair_view in VALID_PAIR_VIEWS else "open"
     active_filter = pair_filter if pair_filter in VALID_PAIR_FILTERS else "all"
     max_hours_str, max_hours_int = _parse_pair_max_hours(pair_max_hours)
+    min_vol_str, min_vol_float = _parse_pair_min_volume(pair_min_volume)
+    max_spread_str, max_spread_float = _parse_pair_max_spread(pair_max_spread)
     active_sport = _normalize_pair_sport(pair_sport)
     active_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
 
@@ -584,12 +677,16 @@ def _pairs_context(
         pair_max_hours=max_hours_int,
         pair_sport=active_sport,
         pair_sort=active_sort,
+        pair_min_volume=min_vol_float,
+        pair_max_spread=max_spread_float,
     )
     return {
         "pairs": formatted,
         "pair_view": active_pair_view,
         "pair_filter": active_filter,
         "pair_max_hours": max_hours_str,
+        "pair_min_volume": min_vol_str,
+        "pair_max_spread": max_spread_str,
         "pair_sport": active_sport,
         "pair_sort": active_sort,
         "pair_sport_options": [label for _, label in ALL_SPORTS],
@@ -602,7 +699,11 @@ def _pairs_context(
             else len(db.get_open_pairs(status="open"))
         ),
         "pair_filters_active": bool(
-            active_filter != "all" or max_hours_str or active_sport
+            active_filter != "all"
+            or max_hours_str
+            or active_sport
+            or min_vol_str
+            or max_spread_str
         ),
     }
 
@@ -695,6 +796,8 @@ def _history_context(
         if lbl and lbl not in ("sharp", "consensus", "Unknown") and lbl not in source_options:
             source_options.append(lbl)
 
+    strategy_history = options.group_history_into_strategies(trades)
+
     return {
         "mode": eff_mode.upper(),
         "history_mode": eff_mode,
@@ -709,6 +812,8 @@ def _history_context(
         "calibration_svg": calibration_svg,
         "monthly_bars_svg": monthly_bars_svg,
         "trades": trades,
+        "by_options_strategy": strategy_history["by_options_strategy"],
+        "strategy_journal": strategy_history["strategy_journal"],
         "filters": {
             "sport": sport,
             "market_type": market_type,
@@ -735,6 +840,8 @@ def _tab_context(
     pair_max_hours: str = "",
     pair_sport: str = "",
     pair_sort: str = "ev",
+    pair_min_volume: str = "",
+    pair_max_spread: str = "",
 ) -> dict[str, Any]:
     active_tab = tab if tab in VALID_TABS else "leads"
     active_sort = sort_by if sort_by in VALID_SORTS else "date_edge"
@@ -743,6 +850,8 @@ def _tab_context(
     active_pair_view = pair_view if pair_view in VALID_PAIR_VIEWS else "open"
     active_pair_filter = pair_filter if pair_filter in VALID_PAIR_FILTERS else "all"
     max_hours_str, _ = _parse_pair_max_hours(pair_max_hours)
+    min_vol_str, _ = _parse_pair_min_volume(pair_min_volume)
+    max_spread_str, _ = _parse_pair_max_spread(pair_max_spread)
     active_pair_sport = _normalize_pair_sport(pair_sport)
     active_pair_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
     ctx: dict[str, Any] = {
@@ -753,11 +862,17 @@ def _tab_context(
         "pair_view": active_pair_view,
         "pair_filter": active_pair_filter,
         "pair_max_hours": max_hours_str,
+        "pair_min_volume": min_vol_str,
+        "pair_max_spread": max_spread_str,
         "pair_sport": active_pair_sport,
         "pair_sort": active_pair_sort,
         "pair_sport_options": [label for _, label in ALL_SPORTS],
         "pair_filters_active": bool(
-            active_pair_filter != "all" or max_hours_str or active_pair_sport
+            active_pair_filter != "all"
+            or max_hours_str
+            or active_pair_sport
+            or min_vol_str
+            or max_spread_str
         ),
         "dismissed_count": db.count_active_dismissed_edges(),
         "pairs_dismissed_count": db.count_active_dismissed_pairs(),
@@ -769,6 +884,7 @@ def _tab_context(
         "edges": [],
         "pairs": [],
         "positions": [],
+        "strategy_positions": [],
         "orders": [],
     }
     if active_tab == "leads":
@@ -780,6 +896,8 @@ def _tab_context(
                     pair_max_hours=max_hours_str,
                     pair_sport=active_pair_sport,
                     pair_sort=active_pair_sort,
+                    pair_min_volume=min_vol_str,
+                    pair_max_spread=max_spread_str,
                 )
             )
         else:
@@ -964,6 +1082,8 @@ def view_tab(
     pair_max_hours: str = Query(""),
     pair_sport: str = Query(""),
     pair_sort: str = Query("ev"),
+    pair_min_volume: str = Query(""),
+    pair_max_spread: str = Query(""),
 ):
     return templates.TemplateResponse(
         request,
@@ -978,6 +1098,8 @@ def view_tab(
             pair_max_hours=pair_max_hours,
             pair_sport=pair_sport,
             pair_sort=pair_sort,
+            pair_min_volume=pair_min_volume,
+            pair_max_spread=pair_max_spread,
         ),
     )
 
@@ -1200,6 +1322,8 @@ def pairs_partial(
     pair_max_hours: str = Query(""),
     pair_sport: str = Query(""),
     pair_sort: str = Query("ev"),
+    pair_min_volume: str = Query(""),
+    pair_max_spread: str = Query(""),
 ):
     ctx = _pairs_context(
         pair_view=pair_view,
@@ -1207,6 +1331,8 @@ def pairs_partial(
         pair_max_hours=pair_max_hours,
         pair_sport=pair_sport,
         pair_sort=pair_sort,
+        pair_min_volume=pair_min_volume,
+        pair_max_spread=pair_max_spread,
     )
     ctx.update(
         {
@@ -1232,6 +1358,8 @@ def run_pairs_scan(
     pair_max_hours: str = Form(""),
     pair_sport: str = Form(""),
     pair_sort: str = Form("ev"),
+    pair_min_volume: str = Form(""),
+    pair_max_spread: str = Form(""),
 ):
     report = pairs.scan_kalshi_pairs(
         sports=sports,
@@ -1262,6 +1390,8 @@ def run_pairs_scan(
         pair_max_hours=pair_max_hours,
         pair_sport=pair_sport,
         pair_sort=pair_sort,
+        pair_min_volume=pair_min_volume,
+        pair_max_spread=pair_max_spread,
     )
     if render_panel:
         return templates.TemplateResponse(
@@ -1399,8 +1529,17 @@ def _positions_context(
     flash_ok: bool = True,
 ) -> dict[str, Any]:
     is_paper = kalshi_mod.TRADING_MODE == "paper"
+    positions = kalshi_client.list_active_positions()
+    try:
+        resting = kalshi_client.list_resting_orders()
+    except Exception:
+        resting = []
+    strategy_positions = options.group_positions_into_strategies(
+        positions, resting_orders=resting
+    )
     ctx: dict[str, Any] = {
-        "positions": kalshi_client.list_active_positions(),
+        "positions": positions,
+        "strategy_positions": strategy_positions,
         "is_paper": is_paper,
         "paper_stats": db.get_paper_stats() if is_paper else None,
         "auto_scalp_enabled": bool(kalshi_mod.AUTO_SCALP_ENABLED),
@@ -1427,6 +1566,13 @@ def positions_partial(request: Request):
 @app.get("/positions/live")
 def positions_live():
     positions = kalshi_client.list_active_positions()
+    try:
+        resting = kalshi_client.list_resting_orders()
+    except Exception:
+        resting = []
+    strategy_positions = options.group_positions_into_strategies(
+        positions, resting_orders=resting
+    )
     pos_map: dict[str, dict[str, Any]] = {}
     for p in positions:
         key = f"{p['ticker']}:{p['side']}"
@@ -1450,7 +1596,18 @@ def positions_live():
             "resting_exit_qty": str(p.get("resting_exit_qty") or ""),
             "resting_exit_price": str(p.get("resting_exit_price") or ""),
         }
-    return JSONResponse({"positions": pos_map})
+    strat_map: dict[str, dict[str, Any]] = {}
+    for sp in strategy_positions:
+        strat_map[str(sp["strategy_key"])] = {
+            "matched_qty": str(sp["matched_qty"]),
+            "value": str(sp["value"]),
+            "pnl": str(sp["pnl"]),
+            "pnl_positive": bool(sp["pnl_positive"]),
+            "delta": float(sp["delta"]),
+            "gamma": float(sp["gamma"]),
+            "lockup_display": str(sp["lockup_display"]),
+        }
+    return JSONResponse({"positions": pos_map, "strategies": strat_map})
 
 
 @app.post("/paper/sync", response_class=HTMLResponse)
@@ -1473,6 +1630,56 @@ def sync_paper_positions(request: Request):
         request,
         "partials/positions.html",
         _positions_context(flash=msg, flash_ok=True),
+        headers={"HX-Trigger": "statsUpdated"},
+    )
+
+
+@app.post("/positions/strategy/close", response_class=HTMLResponse)
+def close_strategy_route(
+    request: Request,
+    tickers: list[str] = Form(...),
+    sides: list[str] = Form(...),
+    contracts: list[float] = Form(...),
+    prices: list[float] = Form(...),
+    post_only: bool = Form(False),
+):
+    if not (len(tickers) == len(sides) == len(contracts) == len(prices)) or not tickers:
+        return templates.TemplateResponse(
+            request,
+            "partials/positions.html",
+            _positions_context(
+                flash="Strategy close failed: mismatched leg parameters.",
+                flash_ok=False,
+            ),
+        )
+
+    ok_msgs: list[str] = []
+    err_msgs: list[str] = []
+    for t, s, qty, prc in zip(tickers, sides, contracts, prices, strict=True):
+        try:
+            res = kalshi_client.close_position(t, s, qty, prc, post_only=post_only)
+        except Exception:
+            logger.exception("Unexpected error closing strategy leg %s", t)
+            res = {"ok": False, "error": "Internal error closing leg"}
+        if res.get("ok"):
+            ok_msgs.append(f"{res['contracts']}x {s} {t} @ ${res['price']}")
+        else:
+            err_msgs.append(f"{t}: {res.get('error', 'failed')}")
+
+    if ok_msgs and not err_msgs:
+        msg = f"Closed strategy legs: {'; '.join(ok_msgs)}"
+        flash_ok = True
+    elif ok_msgs and err_msgs:
+        msg = f"Partial strategy close — OK: {'; '.join(ok_msgs)} | Failed: {'; '.join(err_msgs)}"
+        flash_ok = False
+    else:
+        msg = f"Strategy close failed: {'; '.join(err_msgs)}"
+        flash_ok = False
+
+    return templates.TemplateResponse(
+        request,
+        "partials/positions.html",
+        _positions_context(flash=msg, flash_ok=flash_ok),
         headers={"HX-Trigger": "statsUpdated"},
     )
 

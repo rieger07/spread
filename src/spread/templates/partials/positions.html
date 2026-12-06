@@ -44,17 +44,223 @@
 </div>
 {% endif %}
 
-{% if not positions %}
+{% if not positions and not strategy_positions %}
 <div class="text-xs text-zinc-400 bg-zinc-900/50 border border-zinc-800 rounded-xl p-4">
     No active positions right now.
 </div>
 {% else %}
-<div class="space-y-2.5">
-    {% for p in positions %}
-    <div data-pos-key="{{ p.ticker }}:{{ p.side }}" class="bg-zinc-900 border border-zinc-800 rounded-xl p-3.5 text-xs">
+<div class="space-y-3">
+    {% for sp in strategy_positions %}
+    {% if sp.is_multi_leg %}
+    <div data-strat-key="{{ sp.strategy_key }}" class="bg-zinc-900 border {{ 'border-emerald-700/80' if sp.is_locked_arb else 'border-indigo-800/70' }} rounded-xl p-3.5 text-xs">
+        <div class="flex items-start justify-between gap-2 mb-2.5">
+            <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono uppercase px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if sp.strategy_type == 'box_arb' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if sp.strategy_type == 'long_condor' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                        {{ sp.strategy_badge }}
+                    </span>
+                    {% if sp.sport %}
+                    <span class="font-mono uppercase px-1.5 py-0.5 rounded text-[10px] bg-zinc-800 text-zinc-300">{{ sp.sport }}</span>
+                    {% endif %}
+                    <span class="font-semibold text-sm text-zinc-100">{{ sp.target_label }}</span>
+                    <span data-strat-qty class="font-mono text-zinc-300 font-semibold">{{ sp.matched_qty }}x</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 mt-1 text-[11px] font-mono text-zinc-400">
+                    {% if sp.matchup %}
+                    <span>{{ sp.matchup }}</span>
+                    {% endif %}
+                    <span class="px-1.5 py-0.5 rounded text-[10px] bg-zinc-800/80 text-zinc-300">Θ {{ sp.lockup_display }}</span>
+                    {% if sp.is_delta_neutral %}
+                    <span class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">Δ-Neutral</span>
+                    {% endif %}
+                </div>
+            </div>
+            <div class="text-right font-mono shrink-0">
+                <div>
+                    <span data-strat-value class="text-zinc-200 font-semibold">${{ sp.value }}</span>
+                    <span data-strat-pnl class="font-semibold ml-1.5 {{ 'text-emerald-400' if sp.pnl_positive else 'text-rose-400' }}">
+                        {{ sp.pnl }}
+                    </span>
+                </div>
+                <div class="text-[10px] text-zinc-400 mt-0.5">
+                    Locked ${{ sp.gross_cost }} · Floor ${{ sp.floor_payout }}
+                </div>
+            </div>
+        </div>
+
+        <!-- Strategy Economics & Greeks Strip -->
+        <div class="grid grid-cols-4 gap-2 my-2.5 bg-zinc-950/60 rounded-lg p-2.5 font-mono text-[11px]">
+            <div>
+                <span class="text-[10px] text-zinc-500 block">Net Risk / Ct</span>
+                {% if sp.is_locked_arb %}
+                <span class="text-emerald-400 font-semibold">ARB ({{ "%+.1f"|format(sp.net_risk_cents_per_ct) }}¢)</span>
+                {% else %}
+                <span class="text-zinc-100 font-semibold">{{ "%.1f"|format(sp.net_risk_cents_per_ct) }}¢/ct</span>
+                {% endif %}
+                <span class="text-[10px] text-zinc-400 block">Total ${{ sp.net_risk }}</span>
+            </div>
+            <div>
+                <span class="text-[10px] text-zinc-500 block">Max Profit / R:R</span>
+                <span class="text-emerald-400 font-semibold">${{ sp.max_profit }}</span>
+                <span class="text-[10px] text-zinc-400 block">{{ sp.max_profit_per_ct }}/ct · {{ sp.rr_display }}</span>
+            </div>
+            <div>
+                <span class="text-[10px] text-zinc-500 block">Cost % vs Prior</span>
+                <span class="text-zinc-100 font-semibold">{{ "%.1f"|format(sp.implied_prob_pct) }}%</span>
+                <span class="text-[10px] text-zinc-400 block">
+                    {% if sp.prior_prob_pct is not none %}
+                    Prior {{ "%.1f"|format(sp.prior_prob_pct) }}%
+                    {% else %}
+                    Parity Floor
+                    {% endif %}
+                </span>
+            </div>
+            <div>
+                <span class="text-[10px] text-zinc-500 block">Liquidity &amp; Greeks</span>
+                <span class="text-zinc-200 font-semibold">Vol {{ sp.min_volume_display }} · OI {{ sp.min_oi_display }}</span>
+                <span class="text-[10px] text-zinc-400 block">
+                    Δ {{ "%+.1f"|format(sp.delta) }} · Γ {{ "%.1f"|format(sp.gamma) }} · Spd {{ "%.0f"|format(sp.total_spread_cents) }}¢
+                </span>
+            </div>
+        </div>
+
+        <!-- Strategy Actions + Collapsible Legs -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+            <span class="text-[11px] font-mono text-zinc-400">
+                {{ sp.legs|length }} paired legs · {{ sp.annualized_roc_display }}
+            </span>
+            <form hx-post="/positions/strategy/close" hx-target="#active-positions"
+                data-confirm-trade="true"
+                data-ticker="{{ sp.target_label }}"
+                data-side="STRATEGY"
+                class="flex flex-wrap items-center gap-2">
+                {% for leg in sp.legs %}
+                <input type="hidden" name="tickers" value="{{ leg.ticker }}" />
+                <input type="hidden" name="sides" value="{{ leg.side }}" />
+                <input type="hidden" name="contracts" value="{{ sp.matched_qty }}" />
+                <input type="hidden" name="prices" value="{{ leg.suggested_exit }}" />
+                {% endfor %}
+                <label class="inline-flex items-center gap-1 text-zinc-300 cursor-pointer font-mono text-[11px]">
+                    <input type="checkbox" name="post_only" value="true" class="accent-indigo-500 rounded" />
+                    <span>Post-Only</span>
+                </label>
+                <button type="submit" class="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium text-[11px]">
+                    Close All Legs
+                </button>
+            </form>
+        </div>
+
+        <details class="mt-2.5 border-t border-zinc-800/80 pt-2">
+            <summary class="cursor-pointer text-[11px] font-mono text-indigo-300 hover:text-indigo-200 select-none">
+                Legs ({{ sp.legs|length }}) — per-leg scalp &amp; manual close
+            </summary>
+            <div class="space-y-2 mt-2">
+                {% for p in sp.legs %}
+                <div data-pos-key="{{ p.ticker }}:{{ p.side }}" class="bg-zinc-950/60 border border-zinc-800 rounded-lg p-3 text-xs">
+                    <div class="flex items-start justify-between gap-2 mb-2">
+                        <div>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span
+                                    class="font-mono px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800' if p.side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800' }}">
+                                    {{ p.side }}
+                                </span>
+                                {% if p.market_label %}
+                                <span class="font-semibold text-zinc-100">{{ p.market_label }}</span>
+                                {% endif %}
+                                <span data-pos-summary class="font-mono text-zinc-400">{{ p.contracts }}x @ ${{ p.avg_price }}</span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2 mt-1">
+                                <a href="{{ p.kalshi_url }}" target="_blank" rel="noopener noreferrer"
+                                    class="font-mono text-[11px] text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                                    {{ p.ticker }} ↗
+                                </a>
+                                {% if p.resting_exit_qty %}
+                                <span class="font-mono px-1.5 py-0.5 rounded text-[10px] bg-amber-950/70 text-amber-300 border border-amber-800/70">
+                                    Resting Exit: {{ p.resting_exit_qty }}x @ ${{ p.resting_exit_price }}
+                                </span>
+                                {% endif %}
+                            </div>
+                        </div>
+                        <div class="text-right font-mono shrink-0">
+                            <div>
+                                <span data-pos-value class="text-zinc-300">${{ p.value }}</span>
+                                <span data-pos-pnl class="font-semibold ml-1.5 {{ 'text-emerald-400' if p.pnl_positive else 'text-rose-400' }}">
+                                    {{ p.pnl }}
+                                </span>
+                            </div>
+                            <div class="text-zinc-400 mt-0.5">Book: <strong data-pos-bid class="text-zinc-200">{{ p.bid_cents }}</strong> /
+                                <strong data-pos-ask class="text-zinc-200">{{ p.ask_cents }}</strong>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 py-2 border-t border-zinc-800/80 text-[11px] font-mono">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="text-zinc-400">
+                                Maker Scalp <strong data-pos-scalp-target class="text-zinc-200">{{ p.scalp_cents }}¢</strong>
+                                {% if p.fair_prob_pct is not none %}
+                                <span class="text-zinc-500">· Fair {{ "%.1f"|format(p.fair_prob_pct) }}%</span>
+                                {% endif %}
+                            </span>
+                            <span data-pos-scalp-net class="{{ 'text-emerald-400' if p.scalp_net_positive else 'text-rose-400' }}">
+                                Net ${{ p.scalp_net_profit }} ({{ "%+.1f%%"|format(p.scalp_roi_pct) }} · Fee ${{ p.scalp_total_fee }})
+                            </span>
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" onclick="fillMakerExitForm(this, '{{ p.scalp_price }}')"
+                                class="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[11px] font-mono">
+                                Fill {{ p.scalp_cents }}¢
+                            </button>
+                            <form hx-post="/positions/{{ p.ticker }}/close" hx-target="#active-positions"
+                                data-confirm-trade="true" data-ticker="{{ p.ticker }}" data-side="{{ p.side }}" data-post-only="true">
+                                <input type="hidden" name="side" value="{{ p.side }}" />
+                                <input type="hidden" name="price" value="{{ p.scalp_price }}" />
+                                <input type="hidden" name="contracts" value="{{ p.available_exit_contracts if p.available_exit_contracts and p.available_exit_contracts != '0' else p.contracts }}" />
+                                <input type="hidden" name="post_only" value="true" />
+                                <button type="submit" data-pos-scalp-btn
+                                    {{ 'disabled' if not p.scalp_eligible else '' }}
+                                    class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-[11px]">
+                                    List Maker Exit ({{ '+' ~ p.scalp_profit_cents ~ '¢' if p.scalp_profit_cents >= 0 else p.scalp_profit_cents ~ '¢' }})
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+
+                    <form hx-post="/positions/{{ p.ticker }}/close" hx-target="#active-positions"
+                        data-confirm-trade="true" data-manual-close-form="true" data-ticker="{{ p.ticker }}" data-side="{{ p.side }}"
+                        class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+                        <input type="hidden" name="side" value="{{ p.side }}" />
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label class="text-zinc-400">Exit $</label>
+                            <input type="number" name="price" step="0.01" min="0.01" max="0.99" value="{{ p.suggested_exit }}"
+                                class="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 font-mono" />
+                            <label class="text-zinc-400">Qty</label>
+                            <input type="number" name="contracts" step="0.01" min="0.01" max="{{ p.contracts }}"
+                                value="{{ p.available_exit_contracts if p.available_exit_contracts and p.available_exit_contracts != '0' else p.contracts }}"
+                                class="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 font-mono" />
+                            <label class="inline-flex items-center gap-1 text-zinc-300 cursor-pointer font-mono text-[11px]">
+                                <input type="checkbox" name="post_only" value="true" class="accent-indigo-500 rounded" />
+                                <span>Post-Only</span>
+                            </label>
+                        </div>
+                        <button type="submit" class="px-3 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium">
+                            Close Position
+                        </button>
+                    </form>
+                </div>
+                {% endfor %}
+            </div>
+        </details>
+    </div>
+    {% else %}
+    {% set p = sp.legs[0] %}
+    <div data-pos-key="{{ p.ticker }}:{{ p.side }}" data-strat-key="{{ sp.strategy_key }}" class="bg-zinc-900 border {{ 'border-amber-700/80' if sp.is_unhedged_residual else 'border-zinc-800' }} rounded-xl p-3.5 text-xs">
         <div class="flex items-start justify-between gap-2 mb-2.5">
             <div>
                 <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono uppercase px-1.5 py-0.5 rounded text-[10px] {{ 'bg-amber-950/70 text-amber-300 border border-amber-700/80' if sp.is_unhedged_residual else 'bg-zinc-800 text-zinc-300' }}">
+                        {{ sp.strategy_badge }}
+                    </span>
                     <span
                         class="font-mono px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800' if p.side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800' }}">
                         {{ p.side }}
@@ -62,7 +268,7 @@
                     {% if p.market_label %}
                     <span class="font-semibold text-sm text-zinc-100">{{ p.market_label }}</span>
                     {% endif %}
-                    <span data-pos-summary class="font-mono text-zinc-400">{{ p.contracts }}x @ ${{ p.avg_price }}</span>
+                    <span data-pos-summary class="font-mono text-zinc-400">{{ sp.matched_qty }}x @ ${{ p.avg_price }}</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 mt-1">
                     {% if p.matchup %}
@@ -78,12 +284,22 @@
                     </span>
                     {% endif %}
                 </div>
+                <div class="flex flex-wrap items-center gap-2 mt-1 text-[10px] font-mono text-zinc-400">
+                    <span>Vol {{ sp.min_volume_display }} · OI {{ sp.min_oi_display }}</span>
+                    <span>· Δ {{ "%+.1f"|format(sp.delta) }} · Γ {{ "%.1f"|format(sp.gamma) }} · Θ {{ sp.lockup_display }}</span>
+                    <span>· R:R {{ sp.rr_display }}</span>
+                </div>
+                {% if sp.pending_leg_note %}
+                <div class="mt-1.5 px-2 py-1 rounded bg-sky-950/70 border border-sky-800 text-[10px] font-mono text-sky-200">
+                    {{ sp.pending_leg_note }}
+                </div>
+                {% endif %}
             </div>
             <div class="text-right font-mono shrink-0">
                 <div>
-                    <span data-pos-value class="text-zinc-300">${{ p.value }}</span>
-                    <span data-pos-pnl class="font-semibold ml-1.5 {{ 'text-emerald-400' if p.pnl_positive else 'text-rose-400' }}">
-                        {{ p.pnl }}
+                    <span data-pos-value class="text-zinc-300">${{ sp.value }}</span>
+                    <span data-pos-pnl class="font-semibold ml-1.5 {{ 'text-emerald-400' if sp.pnl_positive else 'text-rose-400' }}">
+                        {{ sp.pnl }}
                     </span>
                 </div>
                 <div class="text-zinc-400 mt-0.5">Book: <strong data-pos-bid class="text-zinc-200">{{ p.bid_cents }}</strong> /
@@ -149,6 +365,7 @@
             </button>
         </form>
     </div>
+    {% endif %}
     {% endfor %}
 </div>
 {% endif %}

@@ -169,6 +169,29 @@
         {% endfor %}
 
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">By Options Strategy</div>
+            {% if not by_options_strategy %}
+            <div class="text-zinc-500 text-[11px]">No strategy trades yet</div>
+            {% else %}
+            <div class="space-y-1.5">
+                {% for os in by_options_strategy %}
+                <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <span class="text-zinc-200 truncate">
+                        {{ os.label }} <span class="text-zinc-500">({{ os.wins }}-{{ os.losses }}{% if os.total > os.settled %}, {{ os.total - os.settled }} open{% endif %})</span>
+                    </span>
+                    <span class="shrink-0 {{ 'text-emerald-400' if os.pnl_positive else 'text-rose-400' }}">
+                        ${{ os.pnl }}
+                        {% if os.roi_pct is not none %}
+                        <span class="text-zinc-400">· {{ "%+.1f%%"|format(os.roi_pct) }}</span>
+                        {% endif %}
+                    </span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">Model Calibration</div>
             <div class="space-y-1.5 text-[11px]">
                 <div class="flex items-center justify-between gap-2">
@@ -587,6 +610,49 @@
         </select>
         <button type="submit" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs">Filter</button>
     </form>
+
+    <!-- Multi-Leg Options Strategy Rollups -->
+    {% if strategy_journal %}
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 space-y-2">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+            Options Strategy Rollups ({{ strategy_journal|length }})
+        </div>
+        <div class="space-y-2">
+            {% for sj in strategy_journal %}
+            <div class="bg-zinc-950/60 border border-zinc-800 rounded-lg p-2.5 text-xs font-mono">
+                <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-[10px] uppercase px-1.5 py-0.5 rounded font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if sj.strategy_type == 'box_arb' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if sj.strategy_type == 'long_condor' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                                {{ sj.strategy_badge }}
+                            </span>
+                            {% if sj.sport %}
+                            <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ sj.sport }}</span>
+                            {% endif %}
+                            <span class="font-semibold text-zinc-100">{{ sj.target_label }}</span>
+                            <span class="text-zinc-400">{{ sj.matched_qty }}x</span>
+                        </div>
+                        <div class="text-[11px] text-zinc-400 mt-1">
+                            {% if sj.matchup %}{{ sj.matchup }} · {% endif %}
+                            Net Risk ${{ sj.net_risk }} · Locked ${{ sj.gross_cost }} · Fees ${{ sj.total_fees }}
+                        </div>
+                    </div>
+                    <div class="text-right shrink-0">
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if sj.status_label == 'WIN' else ('bg-rose-950 text-rose-300 border-rose-800/70' if sj.status_label == 'LOSS' else 'bg-sky-950/70 text-sky-200 border-sky-800') }}">
+                            {{ sj.status_label }}
+                        </span>
+                        {% if sj.pnl %}
+                        <div class="text-sm font-bold mt-1 {{ 'text-emerald-400' if sj.pnl_positive else 'text-rose-400' }}">
+                            ${{ sj.pnl }}
+                        </div>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
 
     <!-- Trade Journal -->
     {% if not trades %}

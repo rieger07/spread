@@ -51,10 +51,15 @@
                 </span>
                 {% endif %}
                 <span
-                    class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded {{ 'bg-indigo-950 text-indigo-300 border border-indigo-800/70' if p.pair_type == 'ml_parity' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if p.pair_type == 'ml_spread_middle' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                    class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded {{ 'bg-indigo-950 text-indigo-300 border border-indigo-800/70' if p.pair_type == 'ml_parity' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if p.pair_type in ('ml_spread_middle', 'spread_condor') else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
                     {{ p.pair_type_badge }}
                 </span>
                 <span class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ p.sport }}</span>
+                {% if p.is_delta_neutral %}
+                <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">
+                    Δ-Neutral
+                </span>
+                {% endif %}
                 <span class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-800">
                     0 Odds Cr
                 </span>
@@ -107,6 +112,7 @@
                 {% endif %}
             </div>
             <div class="text-zinc-300 shrink-0">
+                <span class="text-[10px] text-zinc-500 mr-1.5">Vol {{ p.leg1_volume_display }}</span>
                 Maker <span class="text-zinc-100 font-semibold">{{ "%.0f"|format(p.leg1_maker_price * 100) }}¢</span>
                 <span class="text-zinc-500">/ Ask {{ "%.0f"|format(p.leg1_ask * 100) }}¢</span>
             </div>
@@ -134,6 +140,7 @@
                 {% endif %}
             </div>
             <div class="text-zinc-300 shrink-0">
+                <span class="text-[10px] text-zinc-500 mr-1.5">Vol {{ p.leg2_volume_display }}</span>
                 Maker <span class="text-zinc-100 font-semibold">{{ "%.0f"|format(p.leg2_maker_price * 100) }}¢</span>
                 <span class="text-zinc-500">/ Ask {{ "%.0f"|format(p.leg2_ask * 100) }}¢</span>
             </div>
@@ -161,6 +168,28 @@
             <span class="text-zinc-500 block">Maker Middle EV</span>
             <span class="{{ 'text-emerald-400' if p.maker_middle_ev >= 0 else 'text-zinc-300' }} font-semibold">{{ p.maker_middle_ev_display }}</span>
             <span class="text-[10px] text-zinc-400 block">Taker {{ p.taker_middle_ev_display }}</span>
+        </div>
+    </div>
+
+    <!-- Liquidity & Sports-Native Digital Greeks Strip -->
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-2 px-2.5 py-1.5 rounded-lg bg-zinc-950/60 border border-zinc-800/80 text-[11px] font-mono text-zinc-300">
+        <div class="flex flex-wrap items-center gap-2">
+            <span>Min Vol <strong class="text-zinc-100">{{ p.min_volume_display }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span>OI <strong class="text-zinc-100">{{ p.min_oi_display }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span>Max Spd <strong class="{{ 'text-amber-300' if p.max_spread_cents > 5 else 'text-zinc-100' }}">{{ "%.0f"|format(p.max_spread_cents) }}¢</strong></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            <span>Δ <strong class="{{ 'text-emerald-400' if p.is_delta_neutral else 'text-zinc-100' }}">{{ "%+.1f"|format(p.strategy_delta) }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span>Γ <strong class="text-zinc-100">{{ "%.1f"|format(p.strategy_gamma) }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span>Θ <strong class="text-zinc-100">{{ p.lockup_display }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span>R:R <strong class="text-indigo-300">{{ p.rr_display }}</strong></span>
+            <span class="text-zinc-500">·</span>
+            <span class="text-zinc-400">{{ p.annualized_roc_display }}</span>
         </div>
     </div>
 

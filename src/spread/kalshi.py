@@ -769,15 +769,20 @@ class KalshiClient:
         item["ask_cents"] = ask_cents
         item["bid_dollars"] = q["bid"]
         item["ask_dollars"] = q["ask"]
+        item["volume"] = q.get("volume")
+        item["volume_24h"] = q.get("volume_24h")
+        item["open_interest"] = q.get("open_interest")
         item["kalshi_url"] = build_kalshi_market_url(item["ticker"])
 
         edge_meta = db.get_edge_meta(item["ticker"])
         if edge_meta:
             item["market_label"] = edge_meta["team"]
             item["matchup"] = edge_meta["matchup"]
+            item["commence_time"] = edge_meta.get("commence_time") or q.get("commence_time")
         else:
             item["market_label"] = str(q.get("subtitle") or "")
             item["matchup"] = str(q.get("title") or "")
+            item["commence_time"] = q.get("commence_time")
         return item
 
     def _attach_scalp_metrics(
@@ -892,8 +897,16 @@ class KalshiClient:
                         "contracts": format_contracts(r["contracts"]),
                         "cost": r["cost_dollars"],
                         "avg_price": r["price_dollars"],
+                        "sport": r["sport"] or "",
+                        "strategy_group_id": (
+                            r["strategy_group_id"]
+                            if "strategy_group_id" in r.keys()
+                            else None
+                        ),
                     }
                 )
+                if not p.get("commence_time") and r["commence_time"]:
+                    p["commence_time"] = r["commence_time"]
                 if outcome_side == "YES" and p["bid_dollars"] is not None:
                     mark = Decimal(str(p["bid_dollars"]))
                 elif outcome_side == "NO" and p["ask_dollars"] is not None:
@@ -1030,6 +1043,12 @@ class KalshiClient:
             if buy_row is not None:
                 parent_id = int(buy_row["id"])
                 fair_prob = float(buy_row["fair_prob_at_bet"])
+                if "strategy_group_id" in buy_row.keys() and buy_row["strategy_group_id"]:
+                    p["strategy_group_id"] = buy_row["strategy_group_id"]
+                if not p.get("commence_time") and buy_row["commence_time"]:
+                    p["commence_time"] = buy_row["commence_time"]
+                if buy_row["sport"]:
+                    p["sport"] = buy_row["sport"]
                 entry_coeff = (
                     KALSHI_SPORTS_MAKER_FEE_COEFF
                     if str(buy_row["order_style"] or "maker").lower() == "maker"
@@ -2009,6 +2028,7 @@ class KalshiClient:
         contracts: Decimal | None = None,
         skip_edge_lookup: bool = False,
         edge_meta: dict[str, Any] | None = None,
+        strategy_group_id: str | None = None,
     ) -> dict[str, Any]:
         norm_side = side.strip().upper()
         if norm_side not in ("YES", "NO"):
@@ -2299,6 +2319,7 @@ class KalshiClient:
                     kalshi_ask=float(side_ask),
                     net_edge=round(net_edge, 6),
                     expected_ev_dollars=f"{expected_ev:.2f}",
+                    strategy_group_id=strategy_group_id,
                 )
                 if not skip_edge_lookup:
                     db.set_edge_status(ticker, "placed", side=norm_side)
@@ -2365,6 +2386,7 @@ class KalshiClient:
                     kalshi_ask=float(side_ask),
                     net_edge=round(net_edge, 6),
                     expected_ev_dollars=f"{expected_ev:.2f}",
+                    strategy_group_id=strategy_group_id,
                 )
                 if not skip_edge_lookup:
                     db.set_edge_status(ticker, "placed", side=norm_side)
@@ -2483,6 +2505,7 @@ class KalshiClient:
                 "team": label,
                 "book_source": f"pair:{pair['pair_type']}",
             },
+            strategy_group_id=pair_key,
         )
         if not res["ok"]:
             return res

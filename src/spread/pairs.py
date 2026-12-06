@@ -113,6 +113,21 @@ class PairOpportunity:
     is_strict_taker_arb: bool
 
     mirror_note: str = ""
+    leg1_bid: float | None = None
+    leg1_volume: float = 0.0
+    leg1_volume_24h: float = 0.0
+    leg1_open_interest: float = 0.0
+    leg2_bid: float | None = None
+    leg2_volume: float = 0.0
+    leg2_volume_24h: float = 0.0
+    leg2_open_interest: float = 0.0
+    min_volume: float = 0.0
+    max_spread_cents: float = 0.0
+    strategy_delta: float = 0.0
+    strategy_gamma: float = 0.0
+    lockup_hours: float = 0.0
+    annualized_roc: float | None = None
+    rr_ratio: float | None = None
 
 
 @dataclass
@@ -361,6 +376,44 @@ def _effective_flags(
     return eff_frac, eff_subcent
 
 
+def _extract_market_liquidity(
+    m: dict[str, Any],
+    q: dict[str, float | None],
+    side: str,
+) -> dict[str, float | None]:
+    """Extract side bid, volume, 24h volume, open interest, and bid-ask spread (cents)."""
+    def _num(val: Any) -> float:
+        if val is None:
+            return 0.0
+        try:
+            return max(0.0, float(val))
+        except (TypeError, ValueError):
+            return 0.0
+
+    vol = _num(m.get("volume_fp") if m.get("volume_fp") is not None else m.get("volume"))
+    vol24 = _num(
+        m.get("volume_24h_fp") if m.get("volume_24h_fp") is not None else m.get("volume_24h")
+    )
+    oi = _num(
+        m.get("open_interest_fp")
+        if m.get("open_interest_fp") is not None
+        else m.get("open_interest")
+    )
+    s_up = side.strip().upper()
+    side_bid = q.get("yes_bid") if s_up == "YES" else q.get("no_bid")
+    side_ask = q.get("yes_ask") if s_up == "YES" else q.get("no_ask")
+    spread_c: float | None = None
+    if side_bid is not None and side_ask is not None:
+        spread_c = max(0.0, round((float(side_ask) - float(side_bid)) * 100.0, 1))
+    return {
+        "bid": round(float(side_bid), 4) if side_bid is not None else None,
+        "volume": vol,
+        "volume_24h": vol24,
+        "open_interest": oi,
+        "spread_cents": spread_c,
+    }
+
+
 def _build_pair_opportunity(
     *,
     pair_type: str,
@@ -382,7 +435,15 @@ def _build_pair_opportunity(
     allow_fractional: bool,
     subcent_fees: bool,
     mirror_note: str = "",
+    leg1_liq: dict[str, float | None] | None = None,
+    leg2_liq: dict[str, float | None] | None = None,
+    leg1_strike: float | None = None,
+    leg2_strike: float | None = None,
+    window_width: int = 1,
+    ladder_yes_probs: dict[float, float] | None = None,
 ) -> PairOpportunity:
+    from spread.options import PAIR_TYPE_TO_STRATEGY_TYPE, compute_strategy_greeks
+
     ask1_dec = Decimal(f"{leg1_ask:.2f}")
     ask2_dec = Decimal(f"{leg2_ask:.2f}")
     maker1_dec = max(Decimal("0.01"), ask1_dec - Decimal("0.01"))
@@ -418,6 +479,43 @@ def _build_pair_opportunity(
         allow_strict_arb=True,
     )
 
+    l1 = leg1_liq or {}
+    l2 = leg2_liq or {}
+    stype = PAIR_TYPE_TO_STRATEGY_TYPE.get(pair_type, "long_pin")
+    gross_cost = float(maker_econ["total_cost"]) + float(maker_econ["total_fee"])
+    net_risk = max(0.0, gross_cost - 1.0)
+    max_payout = 1.0 if stype == "box_arb" else 2.0
+    max_profit = max_payout - gross_cost
+    l1_yes_p = leg1_ask if leg1_side.upper() == "YES" else (1.0 - leg1_ask)
+    l2_yes_p = leg2_ask if leg2_side.upper() == "YES" else (1.0 - leg2_ask)
+
+    greeks = compute_strategy_greeks(
+        strategy_type=stype,
+        sport=sport_label,
+        commence_time=commence_time,
+        leg1_yes_prob=l1_yes_p,
+        leg1_side=leg1_side,
+        leg1_strike=leg1_strike,
+        leg1_volume=float(l1.get("volume") or 0.0),
+        leg1_volume_24h=float(l1.get("volume_24h") or 0.0),
+        leg1_open_interest=float(l1.get("open_interest") or 0.0),
+        leg1_spread_cents=l1.get("spread_cents"),
+        leg2_yes_prob=l2_yes_p,
+        leg2_side=leg2_side,
+        leg2_strike=leg2_strike,
+        leg2_volume=float(l2.get("volume") or 0.0),
+        leg2_volume_24h=float(l2.get("volume_24h") or 0.0),
+        leg2_open_interest=float(l2.get("open_interest") or 0.0),
+        leg2_spread_cents=l2.get("spread_cents"),
+        net_risk_per_ct=net_risk,
+        gross_cost_per_ct=gross_cost,
+        max_profit_per_ct=max_profit,
+        expected_ev_per_ct=float(maker_econ["middle_ev"]),
+        prior_prob=float(middle_prior_prob),
+        window_width=window_width,
+        ladder_yes_probs=ladder_yes_probs,
+    )
+
     pair_key = f"{pair_type}:{leg1_ticker}:{leg1_side}:{leg2_ticker}:{leg2_side}"
     return PairOpportunity(
         pair_key=pair_key,
@@ -450,6 +548,21 @@ def _build_pair_opportunity(
         taker_middle_ev=round(float(taker_econ["middle_ev"]), 4),
         is_strict_taker_arb=bool(taker_econ["is_strict_arb"]),
         mirror_note=mirror_note,
+        leg1_bid=l1.get("bid"),
+        leg1_volume=float(l1.get("volume") or 0.0),
+        leg1_volume_24h=float(l1.get("volume_24h") or 0.0),
+        leg1_open_interest=float(l1.get("open_interest") or 0.0),
+        leg2_bid=l2.get("bid"),
+        leg2_volume=float(l2.get("volume") or 0.0),
+        leg2_volume_24h=float(l2.get("volume_24h") or 0.0),
+        leg2_open_interest=float(l2.get("open_interest") or 0.0),
+        min_volume=float(greeks["min_volume"]),
+        max_spread_cents=float(greeks["max_spread_cents"]),
+        strategy_delta=float(greeks["delta"]),
+        strategy_gamma=float(greeks["gamma"]),
+        lockup_hours=float(greeks["lockup_hours"]),
+        annualized_roc=greeks["annualized_roc"],
+        rr_ratio=greeks["rr_ratio"],
     )
 
 
@@ -596,6 +709,8 @@ def detect_ml_parity(
                     allow_fractional=eff_frac,
                     subcent_fees=eff_subcent,
                     mirror_note=mirror_note,
+                    leg1_liq=_extract_market_liquidity(m1, q1, "YES"),
+                    leg2_liq=_extract_market_liquidity(m2, q2, "YES"),
                 )
             )
 
@@ -623,6 +738,8 @@ def detect_ml_parity(
                     allow_fractional=eff_frac,
                     subcent_fees=eff_subcent,
                     mirror_note=mirror_note,
+                    leg1_liq=_extract_market_liquidity(m1, q1, "NO"),
+                    leg2_liq=_extract_market_liquidity(m2, q2, "NO"),
                 )
             )
 
@@ -736,6 +853,11 @@ def detect_ml_spread_middles(
                     middle_prior_prob=prior,
                     allow_fractional=eff_frac,
                     subcent_fees=eff_subcent,
+                    leg1_liq=_extract_market_liquidity(ml_m, q_ml, "YES"),
+                    leg2_liq=_extract_market_liquidity(sp_m, q_sp, "NO"),
+                    leg1_strike=-0.5,
+                    leg2_strike=-1.5,
+                    window_width=1,
                 )
             )
 
@@ -792,6 +914,16 @@ def detect_spread_ladder_middles(
         if len(by_strike) < 2:
             continue
         sorted_items = sorted(by_strike.items(), key=lambda kv: abs(kv[0]))
+        ladder_yes_probs: dict[float, float] = {}
+        for sk, (sm, _sh) in sorted_items:
+            sq = scanner._extract_quotes(sm)
+            ya = _valid_ask(sq.get("yes_ask"))
+            yb = sq.get("yes_bid")
+            if ya is not None and yb is not None:
+                ladder_yes_probs[sk] = round(0.5 * (ya + float(yb)), 4)
+            elif ya is not None:
+                ladder_yes_probs[sk] = ya
+
         for idx in range(len(sorted_items) - 1):
             s1, (m1, hint1) = sorted_items[idx]
             s2, (m2, _hint2) = sorted_items[idx + 1]
@@ -856,6 +988,130 @@ def detect_spread_ladder_middles(
                     middle_prior_prob=prior,
                     allow_fractional=eff_frac,
                     subcent_fees=eff_subcent,
+                    leg1_liq=_extract_market_liquidity(m1, q1, "YES"),
+                    leg2_liq=_extract_market_liquidity(m2, q2, "NO"),
+                    leg1_strike=s1,
+                    leg2_strike=s2,
+                    window_width=1,
+                    ladder_yes_probs=ladder_yes_probs,
+                )
+            )
+
+    return opps
+
+
+def detect_spread_condors(
+    spread_markets: list[dict[str, Any]],
+    *,
+    sport_key: str,
+    sport_label: str,
+    matchup_by_game: dict[str, str] | None = None,
+    allow_fractional: bool | None = None,
+    subcent_fees: bool | None = None,
+) -> list[PairOpportunity]:
+    """Detect 2-point Long Condor windows (-X.5 YES + -(X+2).5 NO -> wins by X+1 or X+2)."""
+    eff_frac, eff_subcent = _effective_flags(allow_fractional, subcent_fees)
+    matchups = matchup_by_game or {}
+
+    grouped: dict[tuple[str, str], dict[float, tuple[dict[str, Any], str]]] = defaultdict(dict)
+    for m in spread_markets:
+        ticker = str(m.get("ticker") or "")
+        if not ticker:
+            continue
+        parsed = scanner._parse_kalshi_spread(m)
+        if not parsed:
+            continue
+        team_hint, strike = parsed
+        if strike >= 0.0 or not scanner._is_half_point(strike):
+            continue
+
+        gk = _extract_game_key(m)
+        team_key = _extract_suffix_alpha(ticker) or scanner.normalize(team_hint)
+        if not gk or not team_key:
+            continue
+
+        q = scanner._extract_quotes(m)
+        if _valid_ask(q.get("yes_ask")) is None and _valid_ask(q.get("no_ask")) is None:
+            continue
+        grouped[(gk, team_key)].setdefault(strike, (m, team_hint))
+
+    opps: list[PairOpportunity] = []
+    for (gk, _team_key), by_strike in grouped.items():
+        if len(by_strike) < 2:
+            continue
+        sorted_items = sorted(by_strike.items(), key=lambda kv: abs(kv[0]))
+        ladder_yes_probs: dict[float, float] = {}
+        for sk, (sm, _sh) in sorted_items:
+            sq = scanner._extract_quotes(sm)
+            ya = _valid_ask(sq.get("yes_ask"))
+            yb = sq.get("yes_bid")
+            if ya is not None and yb is not None:
+                ladder_yes_probs[sk] = round(0.5 * (ya + float(yb)), 4)
+            elif ya is not None:
+                ladder_yes_probs[sk] = ya
+
+        for s1, (m1, hint1) in sorted_items:
+            s2 = s1 - 2.0
+            if s2 not in by_strike:
+                continue
+            m2, _hint2 = by_strike[s2]
+            t1 = str(m1["ticker"])
+            t2 = str(m2["ticker"])
+            if t1 == t2:
+                continue
+
+            q1 = scanner._extract_quotes(m1)
+            q2 = scanner._extract_quotes(m2)
+            leg1_ask = _valid_ask(q1.get("yes_ask"))
+            leg2_ask = _valid_ask(q2.get("no_ask"))
+            if leg1_ask is None or leg2_ask is None:
+                continue
+
+            low_m = int(round(abs(s1) + 0.5))
+            high_m = low_m + 1
+            p_center = 0.5 * (leg1_ask + (1.0 - leg2_ask))
+            base_prior = _base_spread_margin_prior(sport_label, low_m) + _base_spread_margin_prior(
+                sport_label, high_m
+            )
+            prior = _scaled_margin_prior(base_prior, p_center)
+
+            team_display = _clean_spread_team_label(hint1, t1)
+            matchup = matchups.get(gk) or _clean_matchup_title(
+                str(m1.get("title") or m2.get("title") or ""), team_display
+            )
+            commence_time = _extract_commence_time(m1)
+            has_key = (
+                sport_label == "NFL" and (low_m in NFL_KEY_NUMBERS or high_m in NFL_KEY_NUMBERS)
+            )
+            note = "NFL key # window · Historical Margin Prior" if has_key else "2-pt Condor · Historical Margin Prior"
+            middle_label = f"{team_display} wins by {low_m}–{high_m} ({note})"
+
+            opps.append(
+                _build_pair_opportunity(
+                    pair_type="spread_condor",
+                    sport_label=sport_label,
+                    matchup=matchup,
+                    commence_time=commence_time,
+                    leg1_ticker=t1,
+                    leg1_side="YES",
+                    leg1_label=f"{team_display} {s1:+.1f}",
+                    leg1_ask=leg1_ask,
+                    leg1_fractional=bool(m1.get("fractional_trading_enabled", False)),
+                    leg2_ticker=t2,
+                    leg2_side="NO",
+                    leg2_label=f"{team_display} {s2:+.1f}",
+                    leg2_ask=leg2_ask,
+                    leg2_fractional=bool(m2.get("fractional_trading_enabled", False)),
+                    middle_label=middle_label,
+                    middle_prior_prob=prior,
+                    allow_fractional=eff_frac,
+                    subcent_fees=eff_subcent,
+                    leg1_liq=_extract_market_liquidity(m1, q1, "YES"),
+                    leg2_liq=_extract_market_liquidity(m2, q2, "NO"),
+                    leg1_strike=s1,
+                    leg2_strike=s2,
+                    window_width=2,
+                    ladder_yes_probs=ladder_yes_probs,
                 )
             )
 
@@ -920,6 +1176,16 @@ def scan_kalshi_pairs(
             )
             candidates.extend(
                 detect_spread_ladder_middles(
+                    sp_markets,
+                    sport_key=sport_key,
+                    sport_label=sport_label,
+                    matchup_by_game=matchup_by_game,
+                    allow_fractional=eff_frac,
+                    subcent_fees=eff_subcent,
+                )
+            )
+            candidates.extend(
+                detect_spread_condors(
                     sp_markets,
                     sport_key=sport_key,
                     sport_label=sport_label,

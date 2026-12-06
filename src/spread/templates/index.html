@@ -659,6 +659,22 @@
             if (!currentContainer) return;
 
             const livePos = data.positions || {};
+            const liveStrats = data.strategies || {};
+            const stratCards = currentContainer.querySelectorAll("[data-strat-key]");
+            for (const sc of stratCards) {
+                const skey = sc.dataset.stratKey || "";
+                const sp = liveStrats[skey];
+                if (!sp) continue;
+                const sqEl = sc.querySelector("[data-strat-qty]");
+                if (sqEl) sqEl.textContent = `${sp.matched_qty}x`;
+                const svEl = sc.querySelector("[data-strat-value]");
+                if (svEl) svEl.textContent = `$${sp.value}`;
+                const spnlEl = sc.querySelector("[data-strat-pnl]");
+                if (spnlEl) {
+                    spnlEl.textContent = sp.pnl;
+                    spnlEl.className = "font-semibold ml-1.5 " + (sp.pnl_positive ? "text-emerald-400" : "text-rose-400");
+                }
+            }
             const cards = currentContainer.querySelectorAll("[data-pos-key]");
             const seenKeys = new Set();
             let structuralChange = false;
@@ -823,12 +839,16 @@
             const btn = document.getElementById("toggle-pairs-dismissed-btn");
             const filterInput = document.getElementById("pair-filter-input");
             const maxHoursEl = document.getElementById("pair-max-hours-select");
+            const minVolEl = document.getElementById("pair-min-volume-select");
+            const maxSpreadEl = document.getElementById("pair-max-spread-select");
             const sportEl = document.getElementById("pair-sport-select");
             const sortEl = document.getElementById("pair-sort-select");
             return {
                 pair_view: (btn && btn.dataset.pairView) || "open",
                 pair_filter: (filterInput && filterInput.value) || "all",
                 pair_max_hours: (maxHoursEl && maxHoursEl.value) || "",
+                pair_min_volume: (minVolEl && minVolEl.value) || "",
+                pair_max_spread: (maxSpreadEl && maxSpreadEl.value) || "",
                 pair_sport: (sportEl && sportEl.value) || "",
                 pair_sort: (sortEl && sortEl.value) || "ev",
             };
@@ -844,6 +864,16 @@
                 url.searchParams.set("pair_max_hours", params.pair_max_hours);
             } else {
                 url.searchParams.delete("pair_max_hours");
+            }
+            if (params.pair_min_volume) {
+                url.searchParams.set("pair_min_volume", params.pair_min_volume);
+            } else {
+                url.searchParams.delete("pair_min_volume");
+            }
+            if (params.pair_max_spread) {
+                url.searchParams.set("pair_max_spread", params.pair_max_spread);
+            } else {
+                url.searchParams.delete("pair_max_spread");
             }
             if (params.pair_sport) {
                 url.searchParams.set("pair_sport", params.pair_sport);
@@ -877,9 +907,13 @@
 
         function resetPairFilters() {
             const maxHoursEl = document.getElementById("pair-max-hours-select");
+            const minVolEl = document.getElementById("pair-min-volume-select");
+            const maxSpreadEl = document.getElementById("pair-max-spread-select");
             const sportEl = document.getElementById("pair-sport-select");
             const sortEl = document.getElementById("pair-sort-select");
             if (maxHoursEl) maxHoursEl.value = "";
+            if (minVolEl) minVolEl.value = "";
+            if (maxSpreadEl) maxSpreadEl.value = "";
             if (sportEl) sportEl.value = "";
             if (sortEl) sortEl.value = "ev";
             selectPairFilter("all");

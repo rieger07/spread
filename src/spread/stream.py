@@ -38,6 +38,10 @@ def _empty_quote() -> dict[str, float | str | bool | None]:
         "title": "",
         "subtitle": "",
         "fractional_enabled": None,
+        "volume": None,
+        "volume_24h": None,
+        "open_interest": None,
+        "commence_time": None,
         "meta_hydrated_at": None,
         "updated_at": None,
     }
@@ -111,6 +115,26 @@ def hydrate_quotes_batch(
             final_ask = ask if ask is not None else prev["ask"]
             final_title = title or str(prev["title"] or "")
             final_subtitle = subtitle or str(prev["subtitle"] or "")
+            vol = _parse_dollars(m.get("volume_fp") if m.get("volume_fp") is not None else m.get("volume"))
+            vol24 = _parse_dollars(
+                m.get("volume_24h_fp") if m.get("volume_24h_fp") is not None else m.get("volume_24h")
+            )
+            oi = _parse_dollars(
+                m.get("open_interest_fp")
+                if m.get("open_interest_fp") is not None
+                else m.get("open_interest")
+            )
+            commence = (
+                m.get("game_start_time")
+                or m.get("expected_expiration_time")
+                or m.get("close_time")
+                or m.get("expiration_time")
+                or prev.get("commence_time")
+            )
+            final_vol = vol if vol is not None else prev.get("volume")
+            final_vol24 = vol24 if vol24 is not None else prev.get("volume_24h")
+            final_oi = oi if oi is not None else prev.get("open_interest")
+            final_commence = str(commence) if commence else None
 
             db.upsert_kalshi_snapshot(
                 ticker=t,
@@ -121,6 +145,10 @@ def hydrate_quotes_batch(
                 meta_hydrated_at=now_iso,
                 updated_at=now_iso,
                 fractional_enabled=frac_val,
+                volume=final_vol,  # type: ignore[arg-type]
+                volume_24h=final_vol24,  # type: ignore[arg-type]
+                open_interest=final_oi,  # type: ignore[arg-type]
+                commence_time=final_commence,
             )
             quotes[t] = {
                 "bid": final_bid,
@@ -128,6 +156,10 @@ def hydrate_quotes_batch(
                 "title": final_title,
                 "subtitle": final_subtitle,
                 "fractional_enabled": frac_val,
+                "volume": final_vol,
+                "volume_24h": final_vol24,
+                "open_interest": final_oi,
+                "commence_time": final_commence,
                 "meta_hydrated_at": now_iso,
                 "updated_at": now_iso,
             }

@@ -80,7 +80,7 @@
 <div id="pair-filters-bar" class="bg-zinc-900/60 border border-zinc-800 rounded-xl p-2.5 mb-3 space-y-2.5 text-[11px] font-mono">
     <input type="hidden" name="pair_filter" id="pair-filter-input" value="{{ pair_filter or 'all' }}" />
     <div class="flex flex-wrap items-center gap-1.5">
-        {% for fkey, flabel in [('all', 'All'), ('strict_taker', 'Strict Taker'), ('strict_arb', 'Strict Arb'), ('positive_ev', '+EV Only'), ('middles', 'Middles'), ('ml_parity', 'ML Parity')] %}
+        {% for fkey, flabel in [('all', 'All'), ('strict_taker', 'Strict Taker'), ('strict_arb', 'Strict Arb'), ('positive_ev', '+EV Only'), ('middles', 'Pins & Condors'), ('condors', 'Condors'), ('ml_parity', 'Box / ML Parity')] %}
         <button type="button" data-pair-filter-btn="{{ fkey }}" onclick="selectPairFilter('{{ fkey }}')"
             class="px-2 py-1 rounded-md border transition {{ 'bg-indigo-600 text-white border-indigo-500' if (pair_filter or 'all') == fkey else 'bg-zinc-950 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700' }}">
             {{ flabel }}
@@ -96,6 +96,20 @@
                 <option value="48" {{ 'selected' if pair_max_hours == '48' else '' }}>&le; 48h</option>
                 <option value="168" {{ 'selected' if pair_max_hours == '168' else '' }}>&le; 7d</option>
             </select>
+            <select name="pair_min_volume" id="pair-min-volume-select" onchange="refreshPairsList()"
+                class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
+                <option value="" {{ 'selected' if not pair_min_volume else '' }}>Any Vol</option>
+                <option value="50" {{ 'selected' if pair_min_volume == '50' else '' }}>Vol &ge; 50</option>
+                <option value="250" {{ 'selected' if pair_min_volume == '250' else '' }}>Vol &ge; 250</option>
+                <option value="1000" {{ 'selected' if pair_min_volume == '1000' else '' }}>Vol &ge; 1k</option>
+            </select>
+            <select name="pair_max_spread" id="pair-max-spread-select" onchange="refreshPairsList()"
+                class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
+                <option value="" {{ 'selected' if not pair_max_spread else '' }}>Any Spread</option>
+                <option value="2" {{ 'selected' if pair_max_spread == '2' else '' }}>Spd &le; 2¢</option>
+                <option value="5" {{ 'selected' if pair_max_spread == '5' else '' }}>Spd &le; 5¢</option>
+                <option value="10" {{ 'selected' if pair_max_spread == '10' else '' }}>Spd &le; 10¢</option>
+            </select>
             <select name="pair_sport" id="pair-sport-select" onchange="refreshPairsList()"
                 class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
                 <option value="" {{ 'selected' if not pair_sport else '' }}>All Sports</option>
@@ -106,6 +120,9 @@
             <select name="pair_sort" id="pair-sort-select" onchange="refreshPairsList()"
                 class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
                 <option value="ev" {{ 'selected' if (pair_sort or 'ev') == 'ev' else '' }}>Best EV</option>
+                <option value="rr" {{ 'selected' if pair_sort == 'rr' else '' }}>Best R:R</option>
+                <option value="volume" {{ 'selected' if pair_sort == 'volume' else '' }}>Most Volume</option>
+                <option value="delta_neutral" {{ 'selected' if pair_sort == 'delta_neutral' else '' }}>Δ-Neutral</option>
                 <option value="date_ev" {{ 'selected' if pair_sort == 'date_ev' else '' }}>Soonest + EV</option>
                 <option value="date" {{ 'selected' if pair_sort == 'date' else '' }}>Soonest</option>
                 <option value="taker" {{ 'selected' if pair_sort == 'taker' else '' }}>Best Taker</option>

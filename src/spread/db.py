@@ -281,6 +281,7 @@ def init_db() -> None:
             ("post_only", "INTEGER NOT NULL DEFAULT 0"),
             ("filled_at", "TEXT"),
             ("settled_at", "TEXT"),
+            ("strategy_group_id", "TEXT"),
         ]
         for col_name, col_def in order_migrations:
             if col_name not in order_cols:
@@ -311,6 +312,7 @@ def init_db() -> None:
             ("exit_price_dollars", "TEXT"),
             ("exit_fee_dollars", "TEXT NOT NULL DEFAULT '0.00'"),
             ("post_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("strategy_group_id", "TEXT"),
         ]
         for col_name, col_def in paper_migrations:
             if col_name not in paper_cols:
@@ -379,6 +381,42 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE kalshi_snapshots ADD COLUMN fractional_enabled INTEGER"
             )
+        for snap_col, snap_def in (
+            ("volume", "REAL"),
+            ("volume_24h", "REAL"),
+            ("open_interest", "REAL"),
+            ("commence_time", "TEXT"),
+        ):
+            if snap_col not in snap_cols_after:
+                conn.execute(
+                    f"ALTER TABLE kalshi_snapshots ADD COLUMN {snap_col} {snap_def}"
+                )
+
+        pair_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(pair_opportunities)").fetchall()
+        }
+        for pcol, pdef in (
+            ("leg1_bid", "REAL"),
+            ("leg1_volume", "REAL NOT NULL DEFAULT 0.0"),
+            ("leg1_volume_24h", "REAL NOT NULL DEFAULT 0.0"),
+            ("leg1_open_interest", "REAL NOT NULL DEFAULT 0.0"),
+            ("leg2_bid", "REAL"),
+            ("leg2_volume", "REAL NOT NULL DEFAULT 0.0"),
+            ("leg2_volume_24h", "REAL NOT NULL DEFAULT 0.0"),
+            ("leg2_open_interest", "REAL NOT NULL DEFAULT 0.0"),
+            ("min_volume", "REAL NOT NULL DEFAULT 0.0"),
+            ("max_spread_cents", "REAL NOT NULL DEFAULT 0.0"),
+            ("strategy_delta", "REAL NOT NULL DEFAULT 0.0"),
+            ("strategy_gamma", "REAL NOT NULL DEFAULT 0.0"),
+            ("lockup_hours", "REAL NOT NULL DEFAULT 0.0"),
+            ("annualized_roc", "REAL"),
+            ("rr_ratio", "REAL"),
+        ):
+            if pcol not in pair_cols:
+                conn.execute(
+                    f"ALTER TABLE pair_opportunities ADD COLUMN {pcol} {pdef}"
+                )
 
         conn.executescript(
             """
@@ -593,13 +631,32 @@ def upsert_pair_opportunities(
                 INSERT INTO pair_opportunities (
                     pair_key, pair_type, sport, matchup, commence_time,
                     leg1_ticker, leg1_side, leg1_label, leg1_ask, leg1_maker_price, leg1_fractional,
+                    leg1_bid, leg1_volume, leg1_volume_24h, leg1_open_interest,
                     leg2_ticker, leg2_side, leg2_label, leg2_ask, leg2_maker_price, leg2_fractional,
+                    leg2_bid, leg2_volume, leg2_volume_24h, leg2_open_interest,
                     middle_label, middle_prior_prob,
                     maker_total_cost, maker_total_fee, maker_floor_pnl, maker_middle_ev,
                     taker_total_cost, taker_total_fee, taker_floor_pnl, taker_middle_ev,
                     is_strict_arb, is_strict_maker_arb, is_strict_taker_arb,
-                    mirror_note, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                    mirror_note,
+                    min_volume, max_spread_cents, strategy_delta, strategy_gamma,
+                    lockup_hours, annualized_roc, rr_ratio,
+                    status, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    'open', ?
+                )
                 ON CONFLICT(pair_key) DO UPDATE SET
                     pair_type=excluded.pair_type,
                     sport=excluded.sport,
@@ -609,10 +666,18 @@ def upsert_pair_opportunities(
                     leg1_ask=excluded.leg1_ask,
                     leg1_maker_price=excluded.leg1_maker_price,
                     leg1_fractional=excluded.leg1_fractional,
+                    leg1_bid=excluded.leg1_bid,
+                    leg1_volume=excluded.leg1_volume,
+                    leg1_volume_24h=excluded.leg1_volume_24h,
+                    leg1_open_interest=excluded.leg1_open_interest,
                     leg2_label=excluded.leg2_label,
                     leg2_ask=excluded.leg2_ask,
                     leg2_maker_price=excluded.leg2_maker_price,
                     leg2_fractional=excluded.leg2_fractional,
+                    leg2_bid=excluded.leg2_bid,
+                    leg2_volume=excluded.leg2_volume,
+                    leg2_volume_24h=excluded.leg2_volume_24h,
+                    leg2_open_interest=excluded.leg2_open_interest,
                     middle_label=excluded.middle_label,
                     middle_prior_prob=excluded.middle_prior_prob,
                     maker_total_cost=excluded.maker_total_cost,
@@ -627,6 +692,13 @@ def upsert_pair_opportunities(
                     is_strict_maker_arb=excluded.is_strict_maker_arb,
                     is_strict_taker_arb=excluded.is_strict_taker_arb,
                     mirror_note=excluded.mirror_note,
+                    min_volume=excluded.min_volume,
+                    max_spread_cents=excluded.max_spread_cents,
+                    strategy_delta=excluded.strategy_delta,
+                    strategy_gamma=excluded.strategy_gamma,
+                    lockup_hours=excluded.lockup_hours,
+                    annualized_roc=excluded.annualized_roc,
+                    rr_ratio=excluded.rr_ratio,
                     status=CASE
                         WHEN pair_opportunities.status = 'expired' THEN 'open'
                         ELSE pair_opportunities.status
@@ -645,12 +717,20 @@ def upsert_pair_opportunities(
                     float(_pair_field(p, "leg1_ask")),
                     float(_pair_field(p, "leg1_maker_price")),
                     1 if bool(_pair_field(p, "leg1_fractional", False)) else 0,
+                    _pair_field(p, "leg1_bid", None),
+                    float(_pair_field(p, "leg1_volume", 0.0) or 0.0),
+                    float(_pair_field(p, "leg1_volume_24h", 0.0) or 0.0),
+                    float(_pair_field(p, "leg1_open_interest", 0.0) or 0.0),
                     str(_pair_field(p, "leg2_ticker")),
                     str(_pair_field(p, "leg2_side")).upper(),
                     str(_pair_field(p, "leg2_label")),
                     float(_pair_field(p, "leg2_ask")),
                     float(_pair_field(p, "leg2_maker_price")),
                     1 if bool(_pair_field(p, "leg2_fractional", False)) else 0,
+                    _pair_field(p, "leg2_bid", None),
+                    float(_pair_field(p, "leg2_volume", 0.0) or 0.0),
+                    float(_pair_field(p, "leg2_volume_24h", 0.0) or 0.0),
+                    float(_pair_field(p, "leg2_open_interest", 0.0) or 0.0),
                     str(_pair_field(p, "middle_label", "")),
                     float(_pair_field(p, "middle_prior_prob", 0.0)),
                     float(_pair_field(p, "maker_total_cost")),
@@ -665,6 +745,13 @@ def upsert_pair_opportunities(
                     strict_maker,
                     strict_taker,
                     str(_pair_field(p, "mirror_note", "")),
+                    float(_pair_field(p, "min_volume", 0.0) or 0.0),
+                    float(_pair_field(p, "max_spread_cents", 0.0) or 0.0),
+                    float(_pair_field(p, "strategy_delta", 0.0) or 0.0),
+                    float(_pair_field(p, "strategy_gamma", 0.0) or 0.0),
+                    float(_pair_field(p, "lockup_hours", 0.0) or 0.0),
+                    _pair_field(p, "annualized_roc", None),
+                    _pair_field(p, "rr_ratio", None),
                     now,
                 ),
             )
@@ -1065,6 +1152,7 @@ def record_order(
     order_action: str = "buy",
     parent_order_id: int | None = None,
     post_only: bool = False,
+    strategy_group_id: str | None = None,
 ) -> None:
     now = datetime.now(UTC).isoformat()
     norm_action = "sell" if str(order_action).strip().lower() == "sell" else "buy"
@@ -1088,8 +1176,9 @@ def record_order(
                 sport, market_type, matchup, commence_time, book_source,
                 price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
                 fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
-                kalshi_order_id, status, order_action, parent_order_id, post_only, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+                kalshi_order_id, status, order_action, parent_order_id, post_only,
+                strategy_group_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
             """,
             (
                 ticker,
@@ -1115,6 +1204,7 @@ def record_order(
                 norm_action,
                 parent_order_id,
                 1 if post_only else 0,
+                strategy_group_id,
                 now,
             ),
         )
@@ -1227,6 +1317,7 @@ def record_paper_order(
     order_action: str = "buy",
     parent_order_id: int | None = None,
     post_only: bool = False,
+    strategy_group_id: str | None = None,
 ) -> int:
     now = datetime.now(UTC).isoformat()
     norm_action = "sell" if str(order_action).strip().lower() == "sell" else "buy"
@@ -1251,8 +1342,9 @@ def record_paper_order(
                 sport, market_type, matchup, commence_time, book_source,
                 price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
                 fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
-                status, order_action, parent_order_id, post_only, filled_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, order_action, parent_order_id, post_only, strategy_group_id,
+                filled_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ticker,
@@ -1277,6 +1369,7 @@ def record_paper_order(
                 norm_action,
                 parent_order_id,
                 1 if post_only else 0,
+                strategy_group_id,
                 eff_filled_at,
                 now,
             ),
@@ -2097,7 +2190,9 @@ def get_kalshi_quote(ticker: str) -> dict[str, float | str | bool | None]:
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT last_bid, last_ask, title, subtitle, fractional_enabled, meta_hydrated_at, updated_at
+            SELECT last_bid, last_ask, title, subtitle, fractional_enabled,
+                   volume, volume_24h, open_interest, commence_time,
+                   meta_hydrated_at, updated_at
             FROM kalshi_snapshots WHERE ticker = ?
             """,
             (ticker,),
@@ -2109,6 +2204,10 @@ def get_kalshi_quote(ticker: str) -> dict[str, float | str | bool | None]:
             "title": "",
             "subtitle": "",
             "fractional_enabled": None,
+            "volume": None,
+            "volume_24h": None,
+            "open_interest": None,
+            "commence_time": None,
             "meta_hydrated_at": None,
             "updated_at": None,
         }
@@ -2122,6 +2221,12 @@ def get_kalshi_quote(ticker: str) -> dict[str, float | str | bool | None]:
             if row["fractional_enabled"] is not None
             else None
         ),
+        "volume": float(row["volume"]) if row["volume"] is not None else None,
+        "volume_24h": float(row["volume_24h"]) if row["volume_24h"] is not None else None,
+        "open_interest": (
+            float(row["open_interest"]) if row["open_interest"] is not None else None
+        ),
+        "commence_time": row["commence_time"],
         "meta_hydrated_at": row["meta_hydrated_at"],
         "updated_at": row["updated_at"],
     }
@@ -2137,7 +2242,9 @@ def get_kalshi_quotes(
     with get_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT ticker, last_bid, last_ask, title, subtitle, fractional_enabled, meta_hydrated_at, updated_at
+            SELECT ticker, last_bid, last_ask, title, subtitle, fractional_enabled,
+                   volume, volume_24h, open_interest, commence_time,
+                   meta_hydrated_at, updated_at
             FROM kalshi_snapshots WHERE ticker IN ({placeholders})
             """,
             unique,
@@ -2153,6 +2260,12 @@ def get_kalshi_quotes(
                 if r["fractional_enabled"] is not None
                 else None
             ),
+            "volume": float(r["volume"]) if r["volume"] is not None else None,
+            "volume_24h": float(r["volume_24h"]) if r["volume_24h"] is not None else None,
+            "open_interest": (
+                float(r["open_interest"]) if r["open_interest"] is not None else None
+            ),
+            "commence_time": r["commence_time"],
             "meta_hydrated_at": r["meta_hydrated_at"],
             "updated_at": r["updated_at"],
         }
@@ -2170,15 +2283,21 @@ def upsert_kalshi_snapshot(
     subtitle: str | None = None,
     meta_hydrated_at: str | None = None,
     fractional_enabled: bool | None = None,
+    volume: float | None = None,
+    volume_24h: float | None = None,
+    open_interest: float | None = None,
+    commence_time: str | None = None,
 ) -> None:
     frac_db = None if fractional_enabled is None else (1 if fractional_enabled else 0)
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO kalshi_snapshots (
-                ticker, sport_key, title, subtitle, last_bid, last_ask, fractional_enabled, meta_hydrated_at, updated_at
+                ticker, sport_key, title, subtitle, last_bid, last_ask, fractional_enabled,
+                volume, volume_24h, open_interest, commence_time,
+                meta_hydrated_at, updated_at
             )
-            VALUES (?, COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, ?, ?)
+            VALUES (?, COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ticker) DO UPDATE SET
                 sport_key = CASE WHEN excluded.sport_key != '' THEN excluded.sport_key ELSE kalshi_snapshots.sport_key END,
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE kalshi_snapshots.title END,
@@ -2186,6 +2305,10 @@ def upsert_kalshi_snapshot(
                 last_bid = COALESCE(excluded.last_bid, kalshi_snapshots.last_bid),
                 last_ask = COALESCE(excluded.last_ask, kalshi_snapshots.last_ask),
                 fractional_enabled = COALESCE(excluded.fractional_enabled, kalshi_snapshots.fractional_enabled),
+                volume = COALESCE(excluded.volume, kalshi_snapshots.volume),
+                volume_24h = COALESCE(excluded.volume_24h, kalshi_snapshots.volume_24h),
+                open_interest = COALESCE(excluded.open_interest, kalshi_snapshots.open_interest),
+                commence_time = COALESCE(excluded.commence_time, kalshi_snapshots.commence_time),
                 meta_hydrated_at = COALESCE(excluded.meta_hydrated_at, kalshi_snapshots.meta_hydrated_at),
                 updated_at = excluded.updated_at
             """,
@@ -2197,6 +2320,10 @@ def upsert_kalshi_snapshot(
                 bid,
                 ask,
                 frac_db,
+                volume,
+                volume_24h,
+                open_interest,
+                commence_time,
                 meta_hydrated_at,
                 updated_at,
             ),
@@ -2514,6 +2641,7 @@ def _normalize_trade_row(r: sqlite3.Row, mode: str) -> dict[str, Any]:
         "filled_at": filled_at,
         "settled_at": r["settled_at"],
         "created_at": r["created_at"],
+        "strategy_group_id": r["strategy_group_id"] if "strategy_group_id" in r.keys() else None,
     }
 
 
