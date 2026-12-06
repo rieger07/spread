@@ -315,6 +315,43 @@
         </table>
     </div>
 
+    <!-- Scalped vs. Held Capital Turnover -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-2">Scalped vs. Held Capital Efficiency</div>
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2">Cohort</th>
+                    <th class="p-2 text-right">Trades (W-L)</th>
+                    <th class="p-2 text-right">Staked</th>
+                    <th class="p-2 text-right">Avg Lockup</th>
+                    <th class="p-2 text-right">Turns/Wk</th>
+                    <th class="p-2 text-right">Exp EV</th>
+                    <th class="p-2 text-right">Realized</th>
+                    <th class="p-2 text-right">vs EV</th>
+                    <th class="p-2 text-right">ROI</th>
+                    <th class="p-2 text-right">Wkly ROI</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for sr in proof.scalp_vs_hold %}
+                <tr>
+                    <td class="p-2 text-zinc-200 font-semibold whitespace-nowrap">{{ sr.label }}</td>
+                    <td class="p-2 text-right text-zinc-400 whitespace-nowrap">{{ sr.trades }} ({{ sr.wins }}-{{ sr.losses }})</td>
+                    <td class="p-2 text-right text-zinc-300">${{ sr.staked }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ (sr.avg_lockup_hours|string ~ "h") if sr.avg_lockup_hours is not none else "—" }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ "%.2fx"|format(sr.weekly_turnover) if sr.weekly_turnover is not none else "—" }}</td>
+                    <td class="p-2 text-right text-indigo-300">${{ sr.expected_ev }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if sr.pnl_positive else 'text-rose-400' }}">${{ sr.pnl }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if sr.pnl_vs_ev_positive else 'text-rose-400' }}">${{ sr.pnl_vs_ev }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (sr.roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(sr.roi_pct) if sr.roi_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (sr.weekly_roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(sr.weekly_roi_pct) if sr.weekly_roi_pct is not none else "—" }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
     <!-- Diagnostic Bucket Tables -->
     {% for tbl_title, rows in [
         ("Edge-Bucket Monotonicity", proof.edge_buckets),
@@ -575,7 +612,7 @@
                     <span class="text-[10px] text-zinc-500 uppercase block">Entry</span>
                     <div class="text-zinc-200">${{ t.price }} × {{ t.contracts_str or t.contracts }} <span class="text-zinc-400">(${{ t.cost }})</span></div>
                     <div class="text-[10px] text-zinc-500 truncate">
-                        {% if t.kalshi_ask_cents is not none %}Ask {{ t.kalshi_ask_cents }}¢ · {% endif %}Fee ${{ t.fee }}
+                        {% if t.exit_price %}Exit ${{ t.exit_price }}{% if t.exit_fee and t.exit_fee != '0.00' %} · Exit Fee ${{ t.exit_fee }}{% endif %} · {% elif t.kalshi_ask_cents is not none %}Ask {{ t.kalshi_ask_cents }}¢ · {% endif %}Fee ${{ t.fee }}
                     </div>
                 </div>
                 <div class="min-w-0">

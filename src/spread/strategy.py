@@ -264,3 +264,232 @@ def format_kelly_label(
     if reason == "invalid":
         return "Pass (invalid)"
     return "Pass ($0.00)"
+
+
+_SHARP_BOOK_KEYS = ("pinnacle", "circa", "lowvig", "betonlineag")
+
+
+def is_sharp_book_source(book_source: str | None) -> bool:
+    """Return True if book_source reflects a sharp consensus rather than soft/pair books."""
+    low = str(book_source or "").strip().lower()
+    if not low or low.startswith("pair:") or low.startswith("consensus"):
+        return False
+    if low.startswith("sharp"):
+        return True
+    return any(key in low for key in _SHARP_BOOK_KEYS)
+
+
+def _optional_price_dec(raw: float | Decimal | str | None) -> Decimal | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        dec = Decimal(str(raw)).quantize(Decimal("0.01"))
+    except Exception:
+        return None
+    if Decimal("0.01") <= dec <= Decimal("0.99"):
+        return dec
+    return None
+
+
+def compute_round_trip_fees(
+    entry_price: float | Decimal | str,
+    exit_price: float | Decimal | str,
+    contracts: int | float | Decimal | str,
+    *,
+    entry_fee_coeff: float = KALSHI_SPORTS_MAKER_FEE_COEFF,
+    exit_fee_coeff: float = KALSHI_SPORTS_MAKER_FEE_COEFF,
+    entry_fee_override: float | Decimal | str | None = None,
+    subcent: bool = False,
+) -> dict[str, Any]:
+    """Compute entry cost, exit proceeds, round-trip Kalshi fees, and net scalp profit."""
+    entry_dec = Decimal(str(entry_price)).quantize(Decimal("0.01"))
+    exit_dec = Decimal(str(exit_price)).quantize(Decimal("0.01"))
+    qty_dec = Decimal(str(contracts)).quantize(Decimal("0.01"))
+
+    entry_cost = (entry_dec * qty_dec).quantize(Decimal("0.01"))
+    exit_proceeds = (exit_dec * qty_dec).quantize(Decimal("0.01"))
+
+    if entry_fee_override is not None:
+        entry_fee = Decimal(str(entry_fee_override))
+    else:
+        entry_fee = exact_kalshi_fee_dollars(
+            entry_dec, qty_dec, coeff=entry_fee_coeff, subcent=subcent
+        )
+
+    exit_fee = exact_kalshi_fee_dollars(
+        exit_dec, qty_dec, coeff=exit_fee_coeff, subcent=subcent
+    )
+    total_fee = entry_fee + exit_fee
+    net_profit_exact = (exit_proceeds - entry_cost - total_fee).quantize(Decimal("0.0001"))
+    net_profit = (exit_proceeds - entry_cost - total_fee).quantize(Decimal("0.01"))
+    cost_basis = entry_cost + entry_fee
+    roi_pct = (
+        round((float(net_profit_exact) / float(cost_basis)) * 100.0, 1)
+        if cost_basis > Decimal("0")
+        else 0.0
+    )
+
+    return {
+        "entry_cost": entry_cost,
+        "exit_proceeds": exit_proceeds,
+        "entry_fee": entry_fee,
+        "exit_fee": exit_fee,
+        "total_fee": total_fee,
+        "net_profit": net_profit,
+        "net_profit_exact": net_profit_exact,
+        "roi_pct": roi_pct,
+    }
+
+
+def compute_scalp_target(
+    entry_price: float | Decimal | str,
+    contracts: int | float | Decimal | str,
+    fair_prob: float | None,
+    current_bid: float | Decimal | str | None,
+    current_ask: float | Decimal | str | None,
+    min_profit_cents: int = 2,
+    fee_coeff: float = KALSHI_SPORTS_MAKER_FEE_COEFF,
+    *,
+    entry_fee_coeff: float | None = None,
+    entry_fee_override: float | Decimal | str | None = None,
+    subcent: bool = False,
+) -> dict[str, Any]:
+    """Compute a fair-anchored post-only maker sell price and round-trip net profit."""
+    entry_dec = _optional_price_dec(entry_price)
+    try:
+        qty_dec = Decimal(str(contracts)).quantize(Decimal("0.01"))
+    except Exception:
+        qty_dec = Decimal("0.00")
+
+    if entry_dec is None or qty_dec < Decimal("0.01"):
+        zero = Decimal("0.00")
+        return {
+            "target_price": zero,
+            "target_price_str": "0.00",
+            "target_cents": 0,
+            "profit_cents": 0,
+            "entry_price": entry_dec or zero,
+            "contracts": qty_dec,
+            "entry_cost": zero,
+            "exit_proceeds": zero,
+            "entry_fee": zero,
+            "exit_fee": zero,
+            "total_fee": zero,
+            "entry_fee_str": "0.00",
+            "exit_fee_str": "0.00",
+            "total_fee_str": "0.00",
+            "net_profit": zero,
+            "net_profit_exact": Decimal("0.0000"),
+            "net_profit_str": "+0.00",
+            "roi_pct": 0.0,
+            "is_post_only_valid": False,
+            "eligible": False,
+            "reason": "Invalid entry price or quantity",
+        }
+
+    min_step = (Decimal(max(1, int(min_profit_cents))) / Decimal(100)).quantize(
+        Decimal("0.01")
+    )
+    min_profit_floor = entry_dec + min_step
+
+    if fair_prob is not None and 0.0 < float(fair_prob) < 1.0:
+        fair_dec = Decimal(f"{float(fair_prob):.2f}")
+        fair_desired = fair_dec + Decimal("0.01")
+    else:
+        fair_dec = min_profit_floor
+        fair_desired = min_profit_floor
+
+    bid_dec = _optional_price_dec(current_bid)
+    ask_dec = _optional_price_dec(current_ask)
+    post_only_floor = (
+        (bid_dec + Decimal("0.01")) if bid_dec is not None else Decimal("0.01")
+    )
+
+    hard_floor = max(min_profit_floor, fair_dec, post_only_floor)
+    desired = max(min_profit_floor, fair_desired, post_only_floor)
+
+    if ask_dec is not None:
+        undercut = ask_dec - Decimal("0.01")
+        if hard_floor <= undercut < desired:
+            target = undercut
+        else:
+            target = desired
+    else:
+        target = desired
+
+    target = min(Decimal("0.99"), max(Decimal("0.01"), target))
+    eff_entry_coeff = fee_coeff if entry_fee_coeff is None else entry_fee_coeff
+
+    rt = compute_round_trip_fees(
+        entry_dec,
+        target,
+        qty_dec,
+        entry_fee_coeff=eff_entry_coeff,
+        exit_fee_coeff=fee_coeff,
+        entry_fee_override=entry_fee_override,
+        subcent=subcent,
+    )
+    while rt["net_profit_exact"] <= Decimal("0.0000") and target < Decimal("0.99"):
+        target = (target + Decimal("0.01")).quantize(Decimal("0.01"))
+        rt = compute_round_trip_fees(
+            entry_dec,
+            target,
+            qty_dec,
+            entry_fee_coeff=eff_entry_coeff,
+            exit_fee_coeff=fee_coeff,
+            entry_fee_override=entry_fee_override,
+            subcent=subcent,
+        )
+
+    is_post_only_valid = (bid_dec is None) or (target > bid_dec)
+    meets_min_profit = (target - entry_dec) >= min_step and rt[
+        "net_profit_exact"
+    ] > Decimal("0.0000")
+    eligible = (
+        is_post_only_valid
+        and meets_min_profit
+        and qty_dec >= Decimal("0.01")
+        and target > entry_dec
+    )
+
+    reason: str | None = None
+    if not eligible:
+        if bid_dec is not None and bid_dec >= Decimal("0.99"):
+            reason = "Live bid is already at 99¢; cannot rest post-only sell"
+        elif not is_post_only_valid and bid_dec is not None:
+            reason = (
+                f"Target {int((target * 100).to_integral_value())}¢ would cross live bid "
+                f"{int((bid_dec * 100).to_integral_value())}¢"
+            )
+        elif rt["net_profit_exact"] <= Decimal("0.0000"):
+            reason = "Net profit after fees is <= $0.00"
+        else:
+            reason = "Target below minimum profit threshold"
+
+    target_cents = int((target * Decimal(100)).to_integral_value())
+    profit_cents = int(((target - entry_dec) * Decimal(100)).to_integral_value())
+    net_profit_dec = rt["net_profit"]
+
+    return {
+        "target_price": target,
+        "target_price_str": f"{target:.2f}",
+        "target_cents": target_cents,
+        "profit_cents": profit_cents,
+        "entry_price": entry_dec,
+        "contracts": qty_dec,
+        "entry_cost": rt["entry_cost"],
+        "exit_proceeds": rt["exit_proceeds"],
+        "entry_fee": rt["entry_fee"],
+        "exit_fee": rt["exit_fee"],
+        "total_fee": rt["total_fee"],
+        "entry_fee_str": format_fee_dollars(rt["entry_fee"]),
+        "exit_fee_str": format_fee_dollars(rt["exit_fee"]),
+        "total_fee_str": format_fee_dollars(rt["total_fee"]),
+        "net_profit": net_profit_dec,
+        "net_profit_exact": rt["net_profit_exact"],
+        "net_profit_str": f"{net_profit_dec:+.2f}",
+        "roi_pct": rt["roi_pct"],
+        "is_post_only_valid": is_post_only_valid,
+        "eligible": eligible,
+        "reason": reason,
+    }

@@ -467,7 +467,13 @@
                 const estCost = (estContracts * estPrice).toFixed(2);
                 summaryEl.textContent = `BUY ${contractsText}x ${side} on ${ticker} @ ~$${estPrice.toFixed(2)} (est. $${estCost} via ${stratSelect.options[stratSelect.selectedIndex].text})`;
             } else if (priceInput && qtyInput) {
-                summaryEl.textContent = `SELL ${qtyInput.value}x ${side} on ${ticker} @ $${parseFloat(priceInput.value).toFixed(2)}`;
+                const postOnlyInput = form.querySelector("input[name='post_only']");
+                const isPostOnly = Boolean(
+                    form.dataset.postOnly === "true"
+                    || (postOnlyInput && (postOnlyInput.type === "checkbox" ? postOnlyInput.checked : postOnlyInput.value === "true"))
+                );
+                const suffix = isPostOnly ? " [MAKER POST-ONLY]" : "";
+                summaryEl.textContent = `SELL ${qtyInput.value}x ${side} on ${ticker} @ $${parseFloat(priceInput.value).toFixed(2)}${suffix}`;
             } else {
                 summaryEl.textContent = `Submit live PROD order on ${ticker} (${side})`;
             }
@@ -486,6 +492,23 @@
             document.getElementById("prod-confirm-modal")?.close();
             if (fn) fn();
         });
+
+        function fillMakerExitForm(btn, price) {
+            if (!btn) return;
+            const card = btn.closest("[data-pos-key]");
+            if (!card) return;
+            const manualForm = card.querySelector("form[data-manual-close-form='true']");
+            if (!manualForm) return;
+            const priceInput = manualForm.querySelector("input[name='price']");
+            if (priceInput && price) {
+                priceInput.value = price;
+            }
+            const postOnlyCheck = manualForm.querySelector("input[name='post_only'][type='checkbox']");
+            if (postOnlyCheck) {
+                postOnlyCheck.checked = true;
+            }
+            manualForm.dataset.dirty = "true";
+        }
 
         function setActiveTab(name) {
             for (const t of ["leads", "positions", "orders", "history"]) {
@@ -661,6 +684,21 @@
                 if (bidEl) bidEl.textContent = p.bid_cents;
                 const askEl = card.querySelector("[data-pos-ask]");
                 if (askEl) askEl.textContent = p.ask_cents;
+                const scalpTargetEl = card.querySelector("[data-pos-scalp-target]");
+                if (scalpTargetEl && p.scalp_cents) scalpTargetEl.textContent = `${p.scalp_cents}¢`;
+                const scalpNetEl = card.querySelector("[data-pos-scalp-net]");
+                if (scalpNetEl && p.scalp_net_profit) {
+                    const roiStr = Number(p.scalp_roi_pct || 0).toFixed(1);
+                    const roiPrefix = Number(p.scalp_roi_pct || 0) >= 0 ? "+" : "";
+                    scalpNetEl.textContent = `Net $${p.scalp_net_profit} (${roiPrefix}${roiStr}% · Fee $${p.scalp_total_fee})`;
+                    scalpNetEl.className = p.scalp_net_positive ? "text-emerald-400" : "text-rose-400";
+                }
+                const scalpBtn = card.querySelector("[data-pos-scalp-btn]");
+                if (scalpBtn && p.scalp_cents) {
+                    const prof = Number(p.scalp_profit_cents || 0);
+                    scalpBtn.textContent = `List Maker Exit (${prof >= 0 ? "+" : ""}${prof}¢)`;
+                    scalpBtn.disabled = !p.scalp_eligible;
+                }
             }
 
             for (const key of Object.keys(livePos)) {

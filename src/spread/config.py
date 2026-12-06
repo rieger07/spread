@@ -187,6 +187,10 @@ class Settings:
     allow_fractional_contracts: bool
     subcent_fees: bool
 
+    auto_scalp_enabled: bool
+    scalp_min_profit_cents: int
+    scalp_cancel_before_start_mins: int
+
     def validate_startup(self) -> list[str]:
         """Run startup consistency checks.
 
@@ -237,6 +241,11 @@ class Settings:
                 warnings.append(
                     f"SPREAD_ALERT_PROVIDER={self.alert_provider} requires SPREAD_ALERT_URL."
                 )
+
+        if self.auto_scalp_enabled and self.trading_mode == "prod":
+            warnings.append(
+                "SPREAD_AUTO_SCALP_ENABLED=true in prod: post-only take-profit sells will rest automatically on sharp-anchored fills."
+            )
 
         return warnings
 
@@ -454,6 +463,25 @@ def load_settings(
         True,
     )
 
+    auto_scalp_enabled = _parse_bool(
+        source.get("SPREAD_AUTO_SCALP_ENABLED"),
+        False,
+    )
+    scalp_min_profit_cents = _parse_int(
+        source.get("SPREAD_SCALP_MIN_PROFIT_CENTS"),
+        "SPREAD_SCALP_MIN_PROFIT_CENTS",
+        2,
+        min_value=1,
+        max_value=50,
+    )
+    scalp_cancel_before_start_mins = _parse_int(
+        source.get("SPREAD_SCALP_CANCEL_BEFORE_START_MINS"),
+        "SPREAD_SCALP_CANCEL_BEFORE_START_MINS",
+        10,
+        min_value=0,
+        max_value=1440,
+    )
+
     return Settings(
         trading_mode=trading_mode,
         db_path=db_path,
@@ -500,6 +528,9 @@ def load_settings(
         enforce_taker_depth=enforce_taker_depth,
         allow_fractional_contracts=allow_fractional_contracts,
         subcent_fees=subcent_fees,
+        auto_scalp_enabled=auto_scalp_enabled,
+        scalp_min_profit_cents=scalp_min_profit_cents,
+        scalp_cancel_before_start_mins=scalp_cancel_before_start_mins,
     )
 
 

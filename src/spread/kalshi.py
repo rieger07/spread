@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from datetime import time as dt_time
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
@@ -17,10 +17,14 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from spread import db
 from spread.config import resolve_trading_mode, settings
 from spread.strategy import (
+    KALSHI_SPORTS_MAKER_FEE_COEFF,
+    KALSHI_TAKER_FEE_COEFF,
     STRATEGIES,
+    compute_scalp_target,
     exact_kalshi_fee_dollars,
     format_contracts,
     format_fee_dollars,
+    is_sharp_book_source,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,9 @@ KELLY_FRACTION = settings.kelly_fraction
 ENFORCE_TAKER_DEPTH = settings.enforce_taker_depth
 ALLOW_FRACTIONAL_CONTRACTS = settings.allow_fractional_contracts
 SUBCENT_FEES = settings.subcent_fees
+AUTO_SCALP_ENABLED = settings.auto_scalp_enabled
+SCALP_MIN_PROFIT_CENTS = settings.scalp_min_profit_cents
+SCALP_CANCEL_BEFORE_START_MINS = settings.scalp_cancel_before_start_mins
 
 SERIES_SLUGS: dict[str, str] = {
     "kxnflgame": "nfl-game",
@@ -760,15 +767,111 @@ class KalshiClient:
             item["matchup"] = str(q.get("title") or "")
         return item
 
+    def _attach_scalp_metrics(
+        self,
+        item: dict[str, Any],
+        *,
+        fair_prob: float | None,
+        entry_price: Decimal,
+        qty_dec: Decimal,
+        entry_fee_override: Decimal | None,
+        entry_fee_coeff: float,
+        is_fractional: bool,
+        resting_sell_qty: Decimal,
+        resting_sell_price: str,
+        parent_order_id: int | None = None,
+    ) -> dict[str, Any]:
+        side = str(item.get("side") or "YES").strip().upper()
+        yes_bid = item.get("bid_dollars")
+        yes_ask = item.get("ask_dollars")
+        if side == "NO":
+            side_bid = (
+                round(1.0 - float(yes_ask), 4)
+                if yes_ask is not None and 0.0 < float(yes_ask) < 1.0
+                else None
+            )
+            side_ask = (
+                round(1.0 - float(yes_bid), 4)
+                if yes_bid is not None and 0.0 < float(yes_bid) < 1.0
+                else None
+            )
+        else:
+            side_bid = float(yes_bid) if yes_bid is not None else None
+            side_ask = float(yes_ask) if yes_ask is not None else None
+
+        use_subcent = bool(SUBCENT_FEES) and bool(ALLOW_FRACTIONAL_CONTRACTS) and bool(
+            is_fractional or qty_dec != qty_dec.to_integral_value()
+        )
+        scalp = compute_scalp_target(
+            entry_price,
+            qty_dec,
+            fair_prob,
+            side_bid,
+            side_ask,
+            min_profit_cents=SCALP_MIN_PROFIT_CENTS,
+            fee_coeff=KALSHI_SPORTS_MAKER_FEE_COEFF,
+            entry_fee_coeff=entry_fee_coeff,
+            entry_fee_override=entry_fee_override,
+            subcent=use_subcent,
+        )
+        available_exit = max(
+            Decimal("0.00"), (qty_dec - resting_sell_qty).quantize(Decimal("0.01"))
+        )
+        item["parent_order_id"] = parent_order_id
+        item["fair_prob_pct"] = (
+            round(float(fair_prob) * 100.0, 1)
+            if fair_prob is not None and 0.0 < float(fair_prob) < 1.0
+            else None
+        )
+        item["scalp_price"] = scalp["target_price_str"]
+        item["scalp_cents"] = scalp["target_cents"]
+        item["scalp_profit_cents"] = scalp["profit_cents"]
+        item["scalp_net_profit"] = scalp["net_profit_str"]
+        item["scalp_net_positive"] = scalp["net_profit"] >= Decimal("0.00")
+        item["scalp_roi_pct"] = scalp["roi_pct"]
+        item["scalp_total_fee"] = scalp["total_fee_str"]
+        item["scalp_exit_fee"] = scalp["exit_fee_str"]
+        item["scalp_eligible"] = bool(
+            scalp["eligible"] and available_exit > Decimal("0.00")
+        )
+        item["scalp_reason"] = (
+            "Full position already listed for exit"
+            if scalp["eligible"] and available_exit <= Decimal("0.00")
+            else scalp["reason"]
+        )
+        item["resting_exit_qty"] = (
+            format_contracts(resting_sell_qty)
+            if resting_sell_qty > Decimal("0.00")
+            else ""
+        )
+        item["resting_exit_price"] = (
+            resting_sell_price if resting_sell_qty > Decimal("0.00") else ""
+        )
+        item["available_exit_contracts"] = format_contracts(available_exit)
+        return item
+
     def list_active_positions(self) -> list[dict[str, Any]]:
         from spread.stream import hydrate_quotes_batch
 
         if TRADING_MODE == "paper":
-            rows = db.get_paper_orders(("filled",))
+            rows = db.get_paper_orders(("filled",), order_action="buy")
+            resting_sells = db.get_paper_orders(("resting",), order_action="sell")
+            resting_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for sr in resting_sells:
+                key = (str(sr["kalshi_ticker"]), (sr["side"] or "yes").strip().upper())
+                qty_s = Decimal(str(sr["contracts"] or 0)).quantize(Decimal("0.01"))
+                entry = resting_map.setdefault(
+                    key, {"qty": Decimal("0.00"), "price": str(sr["price_dollars"])}
+                )
+                entry["qty"] += qty_s
+
             hydrate_quotes_batch([r["kalshi_ticker"] for r in rows])
             positions = []
             for r in rows:
                 outcome_side = (r["side"] or "yes").upper()
+                qty_dec = Decimal(str(r["contracts"])).quantize(Decimal("0.01"))
+                entry_price_dec = Decimal(str(r["price_dollars"])).quantize(Decimal("0.01"))
+                fee_dec = Decimal(r["fee_dollars"] or "0.00")
                 p = self._attach_quote(
                     {
                         "ticker": r["kalshi_ticker"],
@@ -783,9 +886,8 @@ class KalshiClient:
                 elif outcome_side == "NO" and p["ask_dollars"] is not None:
                     mark = Decimal("1.00") - Decimal(str(p["ask_dollars"]))
                 else:
-                    mark = Decimal(r["price_dollars"])
-                val = (mark * Decimal(str(r["contracts"]))).quantize(Decimal("0.01"))
-                fee_dec = Decimal(r["fee_dollars"] or "0.00")
+                    mark = entry_price_dec
+                val = (mark * qty_dec).quantize(Decimal("0.01"))
                 pnl = (val - Decimal(r["cost_dollars"]) - fee_dec).quantize(
                     Decimal("0.01")
                 )
@@ -793,6 +895,29 @@ class KalshiClient:
                 p["pnl"] = f"{pnl:+.2f}"
                 p["pnl_positive"] = pnl >= Decimal("0.00")
                 p["suggested_exit"] = f"{max(Decimal('0.01'), min(Decimal('0.99'), mark)):.2f}"
+
+                sell_info = resting_map.get((str(r["kalshi_ticker"]), outcome_side), {})
+                snap_frac = bool(db.get_kalshi_quote(r["kalshi_ticker"]).get("fractional_enabled"))
+                is_maker_entry = str(r["order_style"] or "maker").lower() == "maker"
+                entry_coeff = (
+                    KALSHI_SPORTS_MAKER_FEE_COEFF
+                    if is_maker_entry
+                    else KALSHI_TAKER_FEE_COEFF
+                )
+                self._attach_scalp_metrics(
+                    p,
+                    fair_prob=float(r["fair_prob_at_bet"])
+                    if r["fair_prob_at_bet"] is not None
+                    else None,
+                    entry_price=entry_price_dec,
+                    qty_dec=qty_dec,
+                    entry_fee_override=fee_dec,
+                    entry_fee_coeff=entry_coeff,
+                    is_fractional=snap_frac,
+                    resting_sell_qty=sell_info.get("qty", Decimal("0.00")),
+                    resting_sell_price=str(sell_info.get("price") or ""),
+                    parent_order_id=int(r["id"]),
+                )
                 positions.append(p)
             return positions
 
@@ -820,14 +945,25 @@ class KalshiClient:
         hydrate_quotes_batch(
             [str(mp.get("ticker", "")) for mp in raw_positions if mp.get("ticker")]
         )
+        resting_prod_sells = db.get_prod_orders(("open",), order_action="sell")
+        resting_prod_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for sr in resting_prod_sells:
+            key = (str(sr["kalshi_ticker"]), (sr["side"] or "yes").strip().upper())
+            qty_s = Decimal(str(sr["contracts"] or 0)).quantize(Decimal("0.01"))
+            entry = resting_prod_map.setdefault(
+                key, {"qty": Decimal("0.00"), "price": str(sr["price_dollars"])}
+            )
+            entry["qty"] += qty_s
+
         positions = []
         for mp in raw_positions:
             raw_pos = Decimal(str(mp.get("position_fp") or mp.get("position") or "0"))
             if raw_pos == Decimal(0):
                 continue
 
+            ticker = str(mp.get("ticker", ""))
             side = "YES" if raw_pos > 0 else "NO"
-            qty = abs(raw_pos)
+            qty = abs(raw_pos).quantize(Decimal("0.01"))
             qty_str = f"{qty:f}".rstrip("0").rstrip(".") or "0"
 
             exposure_raw = mp.get("market_exposure_dollars")
@@ -846,7 +982,7 @@ class KalshiClient:
 
             p = self._attach_quote(
                 {
-                    "ticker": mp.get("ticker", ""),
+                    "ticker": ticker,
                     "side": side,
                     "contracts": qty_str,
                     "cost": f"{cost_dec:.2f}",
@@ -871,6 +1007,41 @@ class KalshiClient:
             p["suggested_exit"] = (
                 f"{max(Decimal('0.01'), min(Decimal('0.99'), mark_dec)):.2f}"
             )
+
+            buy_row = db.get_active_buy_order_for_ticker("prod", ticker, side)
+            edge_row = db.get_edge(ticker, side=side) if buy_row is None else None
+            fair_prob: float | None = None
+            entry_fee_override: Decimal | None = None
+            entry_coeff = KALSHI_SPORTS_MAKER_FEE_COEFF
+            parent_id: int | None = None
+            if buy_row is not None:
+                parent_id = int(buy_row["id"])
+                fair_prob = float(buy_row["fair_prob_at_bet"])
+                entry_coeff = (
+                    KALSHI_SPORTS_MAKER_FEE_COEFF
+                    if str(buy_row["order_style"] or "maker").lower() == "maker"
+                    else KALSHI_TAKER_FEE_COEFF
+                )
+                row_qty = Decimal(str(buy_row["contracts"] or 0)).quantize(Decimal("0.01"))
+                if row_qty == qty and buy_row["fee_dollars"] is not None:
+                    entry_fee_override = Decimal(str(buy_row["fee_dollars"]))
+            elif edge_row is not None:
+                fair_prob = float(edge_row["fair_prob"])
+
+            sell_info = resting_prod_map.get((ticker, side), {})
+            snap_frac = bool(db.get_kalshi_quote(ticker).get("fractional_enabled"))
+            self._attach_scalp_metrics(
+                p,
+                fair_prob=fair_prob,
+                entry_price=avg_price,
+                qty_dec=qty,
+                entry_fee_override=entry_fee_override,
+                entry_fee_coeff=entry_coeff,
+                is_fractional=snap_frac,
+                resting_sell_qty=sell_info.get("qty", Decimal("0.00")),
+                resting_sell_price=str(sell_info.get("price") or ""),
+                parent_order_id=parent_id,
+            )
             positions.append(p)
 
         return positions
@@ -881,7 +1052,16 @@ class KalshiClient:
         side: str,
         contracts: float,
         exit_price_dollars: float,
+        *,
+        post_only: bool = False,
+        parent_order_id: int | None = None,
+        strategy_name: str = "",
+        live_quote_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        norm_side = side.strip().upper()
+        if norm_side not in ("YES", "NO"):
+            return {"ok": False, "error": f"Unsupported contract side: {side!r}"}
+
         exit_price = Decimal(f"{exit_price_dollars:.2f}")
         qty_dec = Decimal(str(contracts))
         if exit_price <= Decimal("0.00") or exit_price >= Decimal("1.00"):
@@ -889,32 +1069,173 @@ class KalshiClient:
         if qty_dec <= Decimal(0):
             return {"ok": False, "error": "Contracts must be greater than 0"}
 
-        if TRADING_MODE == "paper":
-            qty_quant = qty_dec.quantize(Decimal("0.01"))
-            if qty_quant < Decimal("0.01") or qty_dec != qty_quant:
-                return {
-                    "ok": False,
-                    "error": "Paper contracts must be at least 0.01 (max 2 decimals)",
-                }
-            try:
-                pnl = db.close_paper_position(
-                    ticker, exit_price, contracts=qty_quant
-                )
-            except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
+        qty_quant = qty_dec.quantize(Decimal("0.01"))
+        if qty_quant < Decimal("0.01") or qty_dec != qty_quant:
             return {
-                "ok": True,
-                "mode": "paper",
-                "ticker": ticker,
-                "contracts": format_contracts(qty_quant),
-                "price": f"{exit_price:.2f}",
-                "order_id": f"PAPER-CLOSE ({pnl:+.2f})",
+                "ok": False,
+                "error": "Contracts must be at least 0.01 (max 2 decimals)",
             }
 
-        if side.upper() == "NO":
+        is_frac_qty = qty_quant != qty_quant.to_integral_value()
+        if post_only:
+            try:
+                live_quote = (
+                    live_quote_override
+                    if live_quote_override is not None
+                    else self.get_live_market_quote(ticker)
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"Live quote unavailable for {ticker} (fail-closed): {exc}",
+                }
+
+            if norm_side == "YES":
+                side_bid_raw = live_quote.get("bid")
+            else:
+                side_bid_raw = live_quote.get("no_bid")
+                if side_bid_raw is None and live_quote.get("ask") is not None:
+                    yes_ask_val = float(live_quote["ask"])
+                    if 0.0 < yes_ask_val < 1.0:
+                        side_bid_raw = round(1.0 - yes_ask_val, 4)
+
+            if side_bid_raw is not None and 0.01 <= float(side_bid_raw) <= 0.99:
+                live_bid = Decimal(f"{float(side_bid_raw):.2f}")
+                if exit_price <= live_bid:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Post-only {norm_side} exit ${exit_price} would cross live "
+                            f"{norm_side} bid ${live_bid}; raise exit price above ${live_bid}"
+                        ),
+                    }
+            snap_frac = bool(live_quote.get("fractional_enabled"))
+        else:
+            snap_frac = bool(db.get_kalshi_quote(ticker).get("fractional_enabled"))
+
+        use_subcent = (
+            bool(SUBCENT_FEES)
+            and bool(ALLOW_FRACTIONAL_CONTRACTS)
+            and (snap_frac or is_frac_qty)
+        )
+        fee_coeff = (
+            KALSHI_SPORTS_MAKER_FEE_COEFF if post_only else KALSHI_TAKER_FEE_COEFF
+        )
+        exit_fee = exact_kalshi_fee_dollars(
+            exit_price, qty_quant, coeff=fee_coeff, subcent=use_subcent
+        )
+        exit_fee_str = format_fee_dollars(exit_fee)
+
+        if TRADING_MODE == "paper":
+            with self._order_lock:
+                total_filled = db.get_filled_buy_contracts("paper", ticker, norm_side)
+                resting_sells = db.get_resting_sell_contracts("paper", ticker, norm_side)
+                available = (total_filled - resting_sells).quantize(Decimal("0.01"))
+                if total_filled <= Decimal("0.00"):
+                    return {
+                        "ok": False,
+                        "error": f"No filled paper {norm_side} position found for {ticker}",
+                    }
+                if qty_quant > available:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Requested close qty {format_contracts(qty_quant)} exceeds "
+                            f"available unencumbered {norm_side} position ({format_contracts(available)})"
+                        ),
+                    }
+
+                if post_only:
+                    parent_row = db.get_active_buy_order_for_ticker(
+                        "paper", ticker, norm_side
+                    )
+                    eff_parent_id = (
+                        parent_order_id
+                        if parent_order_id is not None
+                        else (int(parent_row["id"]) if parent_row is not None else None)
+                    )
+                    proceeds = (exit_price * qty_quant).quantize(Decimal("0.01"))
+                    fair_val = (
+                        float(parent_row["fair_prob_at_bet"])
+                        if parent_row is not None
+                        else float(exit_price)
+                    )
+                    sell_id = db.record_paper_order(
+                        ticker=ticker,
+                        strategy=strategy_name or "maker_scalp",
+                        order_style="maker",
+                        side=norm_side.lower(),
+                        price=f"{exit_price:.2f}",
+                        contracts=qty_quant,
+                        cost=f"{proceeds:.2f}",
+                        fair_prob=fair_val,
+                        status="resting",
+                        fee_dollars=exit_fee_str,
+                        sport=str(parent_row["sport"]) if parent_row is not None else "",
+                        market_type=(
+                            str(parent_row["market_type"])
+                            if parent_row is not None
+                            else ""
+                        ),
+                        matchup=str(parent_row["matchup"]) if parent_row is not None else "",
+                        commence_time=(
+                            parent_row["commence_time"]
+                            if parent_row is not None
+                            else None
+                        ),
+                        team=str(parent_row["team"]) if parent_row is not None else "",
+                        book_source=(
+                            str(parent_row["book_source"])
+                            if parent_row is not None
+                            else ""
+                        ),
+                        expected_ev_dollars="0.00",
+                        net_edge=0.0,
+                        order_action="sell",
+                        parent_order_id=eff_parent_id,
+                        post_only=True,
+                    )
+                    return {
+                        "ok": True,
+                        "mode": "paper",
+                        "ticker": ticker,
+                        "side": norm_side,
+                        "contracts": format_contracts(qty_quant),
+                        "price": f"{exit_price:.2f}",
+                        "fee": exit_fee_str,
+                        "post_only": True,
+                        "status": "resting",
+                        "order_id": f"PAPER-EXIT-{sell_id}",
+                        "paper_order_id": sell_id,
+                    }
+
+                try:
+                    pnl = db.close_paper_position(
+                        ticker,
+                        exit_price,
+                        contracts=qty_quant,
+                        exit_fee=exit_fee,
+                        side=norm_side,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {
+                    "ok": True,
+                    "mode": "paper",
+                    "ticker": ticker,
+                    "side": norm_side,
+                    "contracts": format_contracts(qty_quant),
+                    "price": f"{exit_price:.2f}",
+                    "fee": exit_fee_str,
+                    "post_only": False,
+                    "status": "closed",
+                    "order_id": f"PAPER-CLOSE ({pnl:+.2f})",
+                }
+
+        if norm_side == "NO":
             book_side = "bid"
             book_price = (Decimal("1.00") - exit_price).quantize(Decimal("0.01"))
-            required_dollars = (book_price * qty_dec).quantize(Decimal("0.01"))
+            required_dollars = (book_price * qty_quant).quantize(Decimal("0.01"))
         else:
             book_side = "ask"
             book_price = exit_price
@@ -923,23 +1244,66 @@ class KalshiClient:
         payload: dict[str, Any] = {
             "ticker": ticker,
             "side": book_side,
-            "count": f"{qty_dec:.2f}",
+            "count": f"{qty_quant:.2f}",
             "price": f"{book_price:.4f}",
             "time_in_force": "good_till_canceled",
             "self_trade_prevention_type": "taker_at_cross",
             "client_order_id": str(uuid.uuid4()),
         }
+        if post_only:
+            payload["post_only"] = True
+
         try:
             res = self._post_order_with_shard_retry(ticker, payload, required_dollars)
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
         order_id = res.get("order_id") or res.get("order", {}).get("order_id")
+
+        parent_row = db.get_active_buy_order_for_ticker("prod", ticker, norm_side)
+        eff_parent_id = (
+            parent_order_id
+            if parent_order_id is not None
+            else (int(parent_row["id"]) if parent_row is not None else None)
+        )
+        proceeds = (exit_price * qty_quant).quantize(Decimal("0.01"))
+        fair_val = (
+            float(parent_row["fair_prob_at_bet"])
+            if parent_row is not None
+            else float(exit_price)
+        )
+        db.record_order(
+            ticker=ticker,
+            env="prod",
+            side=norm_side.lower(),
+            price=f"{exit_price:.2f}",
+            contracts=qty_quant,
+            cost=f"{proceeds:.2f}",
+            fair_prob=fair_val,
+            order_id=order_id,
+            strategy=strategy_name or ("maker_scalp" if post_only else "manual_exit"),
+            order_style="maker" if post_only else "taker",
+            fee_dollars=exit_fee_str,
+            sport=str(parent_row["sport"]) if parent_row is not None else "",
+            market_type=str(parent_row["market_type"]) if parent_row is not None else "",
+            matchup=str(parent_row["matchup"]) if parent_row is not None else "",
+            commence_time=parent_row["commence_time"] if parent_row is not None else None,
+            team=str(parent_row["team"]) if parent_row is not None else "",
+            book_source=str(parent_row["book_source"]) if parent_row is not None else "",
+            net_edge=0.0,
+            expected_ev_dollars="0.00",
+            order_action="sell",
+            parent_order_id=eff_parent_id,
+            post_only=post_only,
+        )
         return {
             "ok": True,
             "mode": "prod",
             "ticker": ticker,
-            "contracts": f"{qty_dec:g}",
+            "side": norm_side,
+            "contracts": f"{qty_quant:g}",
             "price": f"{exit_price:.2f}",
+            "fee": exit_fee_str,
+            "post_only": post_only,
             "order_id": order_id,
         }
 
@@ -951,14 +1315,25 @@ class KalshiClient:
             hydrate_quotes_batch([r["kalshi_ticker"] for r in rows])
             results = []
             for r in rows:
+                row_keys = set(r.keys())
                 outcome_side = (r["side"] or "yes").upper()
-                book_side = "ask" if outcome_side == "NO" else "bid"
+                norm_action = (
+                    str((r["order_action"] if "order_action" in row_keys else "buy") or "buy")
+                    .strip()
+                    .upper()
+                )
+                book_side = (
+                    "bid"
+                    if (norm_action == "BUY" and outcome_side == "YES")
+                    or (norm_action == "SELL" and outcome_side == "NO")
+                    else "ask"
+                )
                 results.append(
                     self._attach_quote(
                         {
                             "id": str(r["id"]),
                             "ticker": r["kalshi_ticker"],
-                            "action": "BUY",
+                            "action": norm_action,
                             "outcome_side": outcome_side,
                             "book_side": book_side,
                             "price": r["price_dollars"],
@@ -966,6 +1341,9 @@ class KalshiClient:
                             "cost": r["cost_dollars"],
                             "status": r["status"],
                             "strategy": r["strategy"],
+                            "post_only": bool(r["post_only"])
+                            if "post_only" in row_keys
+                            else False,
                             "client_order_id": "",
                         }
                     )
@@ -1025,6 +1403,7 @@ class KalshiClient:
                         "contracts": contracts_str,
                         "cost": f"{cost_dec:.2f}",
                         "status": o.get("status", "resting"),
+                        "post_only": bool(o.get("post_only", False)),
                         "client_order_id": o.get("client_order_id", ""),
                     }
                 )
@@ -1202,38 +1581,88 @@ class KalshiClient:
                 existing = db.get_paper_order(paper_order_id)
                 if not existing:
                     return {"ok": False, "error": "Paper order not found"}
-                old_cost = Decimal(existing["cost_dollars"])
-                extra_cost = max(Decimal("0.00"), cost - old_cost)
-                spent = db.get_local_daily_spend("paper")
-                if spent + extra_cost > MAX_DAILY_SPEND_DOLLARS:
-                    return {
-                        "ok": False,
-                        "error": f"Daily spend exceeds ${MAX_DAILY_SPEND_DOLLARS} cap",
-                    }
-                cash = db.get_paper_cash()
-                if cash - extra_cost < MIN_CASH_RESERVE_DOLLARS:
-                    return {
-                        "ok": False,
-                        "error": f"Cash would drop below ${MIN_CASH_RESERVE_DOLLARS} reserve",
-                    }
+                existing_keys = set(existing.keys())
+                is_sell_paper = (
+                    str(
+                        (existing["order_action"] if "order_action" in existing_keys else "buy")
+                        or "buy"
+                    )
+                    .strip()
+                    .lower()
+                    == "sell"
+                )
+                if is_sell_paper:
+                    sell_side = str(existing["side"] or "yes").strip().upper()
+                    filled_qty = db.get_filled_buy_contracts("paper", ticker, sell_side)
+                    other_sells = db.get_resting_sell_contracts(
+                        "paper", ticker, sell_side, exclude_order_id=paper_order_id
+                    )
+                    available = (filled_qty - other_sells).quantize(Decimal("0.01"))
+                    if contracts_quant > available:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Amended sell qty {format_contracts(contracts_quant)} exceeds "
+                                f"available {sell_side} position ({format_contracts(available)})"
+                            ),
+                        }
+                    is_post_only_sell = (
+                        bool(existing["post_only"])
+                        if "post_only" in existing_keys
+                        else True
+                    )
+                    sell_coeff = (
+                        KALSHI_SPORTS_MAKER_FEE_COEFF
+                        if is_post_only_sell
+                        else KALSHI_TAKER_FEE_COEFF
+                    )
+                    new_fee = format_fee_dollars(
+                        exact_kalshi_fee_dollars(
+                            price, contracts_quant, coeff=sell_coeff, subcent=use_subcent
+                        )
+                    )
+                    db.amend_paper_order(
+                        paper_order_id,
+                        f"{price:.2f}",
+                        contracts_quant,
+                        f"{cost:.2f}",
+                        fee_dollars=new_fee,
+                        net_edge=0.0,
+                        expected_ev_dollars="0.00",
+                    )
+                else:
+                    old_cost = Decimal(existing["cost_dollars"])
+                    extra_cost = max(Decimal("0.00"), cost - old_cost)
+                    spent = db.get_local_daily_spend("paper")
+                    if spent + extra_cost > MAX_DAILY_SPEND_DOLLARS:
+                        return {
+                            "ok": False,
+                            "error": f"Daily spend exceeds ${MAX_DAILY_SPEND_DOLLARS} cap",
+                        }
+                    cash = db.get_paper_cash()
+                    if cash - extra_cost < MIN_CASH_RESERVE_DOLLARS:
+                        return {
+                            "ok": False,
+                            "error": f"Cash would drop below ${MIN_CASH_RESERVE_DOLLARS} reserve",
+                        }
 
-                new_fee, new_net_edge, new_ev = self._amended_entry_metrics(
-                    float(existing["fair_prob_at_bet"]),
-                    str(existing["strategy"] or "maker_1c_2pct"),
-                    str(existing["order_style"] or "maker"),
-                    price,
-                    contracts_quant,
-                    subcent=use_subcent,
-                )
-                db.amend_paper_order(
-                    paper_order_id,
-                    f"{price:.2f}",
-                    contracts_quant,
-                    f"{cost:.2f}",
-                    fee_dollars=new_fee,
-                    net_edge=new_net_edge,
-                    expected_ev_dollars=new_ev,
-                )
+                    new_fee, new_net_edge, new_ev = self._amended_entry_metrics(
+                        float(existing["fair_prob_at_bet"]),
+                        str(existing["strategy"] or "maker_1c_2pct"),
+                        str(existing["order_style"] or "maker"),
+                        price,
+                        contracts_quant,
+                        subcent=use_subcent,
+                    )
+                    db.amend_paper_order(
+                        paper_order_id,
+                        f"{price:.2f}",
+                        contracts_quant,
+                        f"{cost:.2f}",
+                        fee_dollars=new_fee,
+                        net_edge=new_net_edge,
+                        expected_ev_dollars=new_ev,
+                    )
                 return {
                     "ok": True,
                     "order_id": order_id,
@@ -1323,16 +1752,39 @@ class KalshiClient:
             prod_fee: str | None = None
             prod_net_edge: float | None = None
             prod_ev: str | None = None
-            local_row = db.get_order_by_kalshi_id(order_id) if is_buy else None
-            if local_row is not None and local_row["fair_prob_at_bet"] is not None:
-                prod_fee, prod_net_edge, prod_ev = self._amended_entry_metrics(
-                    float(local_row["fair_prob_at_bet"]),
-                    str(local_row["strategy"] or "taker_3pct"),
-                    str(local_row["order_style"] or "taker"),
-                    price,
-                    contracts_quant,
-                    subcent=use_subcent,
+            local_row = db.get_order_by_kalshi_id(order_id)
+            if local_row is not None:
+                local_keys = set(local_row.keys())
+                local_action = (
+                    str((local_row["order_action"] if "order_action" in local_keys else "buy") or "buy")
+                    .strip()
+                    .lower()
                 )
+                if local_action == "sell":
+                    is_post_only_sell = (
+                        bool(local_row["post_only"])
+                        if "post_only" in local_keys
+                        else True
+                    )
+                    sell_coeff = (
+                        KALSHI_SPORTS_MAKER_FEE_COEFF
+                        if is_post_only_sell
+                        else KALSHI_TAKER_FEE_COEFF
+                    )
+                    prod_fee = format_fee_dollars(
+                        exact_kalshi_fee_dollars(
+                            price, contracts_quant, coeff=sell_coeff, subcent=use_subcent
+                        )
+                    )
+                elif local_row["fair_prob_at_bet"] is not None:
+                    prod_fee, prod_net_edge, prod_ev = self._amended_entry_metrics(
+                        float(local_row["fair_prob_at_bet"]),
+                        str(local_row["strategy"] or "taker_3pct"),
+                        str(local_row["order_style"] or "taker"),
+                        price,
+                        contracts_quant,
+                        subcent=use_subcent,
+                    )
 
             db.update_order_amended(
                 order_id,
@@ -1356,10 +1808,20 @@ class KalshiClient:
                 paper_order_id = int(order_id)
             except ValueError:
                 return {"ok": False, "error": "Invalid paper order ID"}
+            existing = db.get_paper_order(paper_order_id)
             db.cancel_paper_order(paper_order_id)
-            db.set_edge_status(ticker, "open")
+            existing_action = (
+                str((existing["order_action"] if "order_action" in existing.keys() else "buy") or "buy")
+                .strip()
+                .lower()
+                if existing is not None
+                else "buy"
+            )
+            if existing_action != "sell":
+                db.set_edge_status(ticker, "open")
             return {"ok": True, "order_id": order_id}
 
+        existing = db.get_order_by_kalshi_id(order_id)
         try:
             self.request(
                 "DELETE",
@@ -1371,8 +1833,152 @@ class KalshiClient:
             return {"ok": False, "error": str(exc)}
         self.invalidate_balance_cache()
         db.mark_order_canceled(order_id)
-        db.set_edge_status(ticker, "open")
+        existing_action = (
+            str((existing["order_action"] if "order_action" in existing.keys() else "buy") or "buy")
+            .strip()
+            .lower()
+            if existing is not None
+            else "buy"
+        )
+        if existing_action != "sell":
+            db.set_edge_status(ticker, "open")
         return {"ok": True, "order_id": order_id}
+
+    def maybe_submit_auto_scalp(
+        self,
+        mode: str,
+        *,
+        paper_order_id: int | None = None,
+        prod_order_id: str | None = None,
+        live_quote_override: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Submit a post-only take-profit sell when a sharp-anchored buy fills and AUTO_SCALP_ENABLED."""
+        if not AUTO_SCALP_ENABLED:
+            return None
+
+        if mode == "paper":
+            if paper_order_id is None:
+                return None
+            row = db.get_paper_order(paper_order_id)
+        else:
+            if not prod_order_id:
+                return None
+            row = db.get_order_by_kalshi_id(prod_order_id)
+        if row is None:
+            return None
+
+        row_keys = set(row.keys())
+        order_action = str(
+            (row["order_action"] if "order_action" in row_keys else "buy") or "buy"
+        ).strip().lower()
+        if order_action != "buy":
+            return None
+
+        book_source = str((row["book_source"] if "book_source" in row_keys else "") or "")
+        if not is_sharp_book_source(book_source):
+            return None
+
+        fair_prob = float(row["fair_prob_at_bet"])
+        if not (0.0 < fair_prob < 1.0):
+            return None
+        entry_price = Decimal(str(row["price_dollars"])).quantize(Decimal("0.01"))
+        qty = Decimal(str(row["contracts"])).quantize(Decimal("0.01"))
+        if qty < Decimal("0.01") or Decimal(f"{fair_prob:.4f}") <= entry_price:
+            return None
+
+        ticker = str(row["kalshi_ticker"])
+        side = str(row["side"] or "yes").strip().upper()
+        ref_now = now or datetime.now(UTC)
+        if SCALP_CANCEL_BEFORE_START_MINS > 0:
+            commence_raw = row["commence_time"]
+            if not commence_raw:
+                edge_row = db.get_edge(ticker, side=side)
+                commence_raw = edge_row["commence_time"] if edge_row is not None else None
+            if commence_raw:
+                try:
+                    commence_dt = datetime.fromisoformat(
+                        str(commence_raw).replace("Z", "+00:00")
+                    )
+                    if commence_dt.tzinfo is None:
+                        commence_dt = commence_dt.replace(tzinfo=UTC)
+                    if commence_dt <= ref_now + timedelta(
+                        minutes=SCALP_CANCEL_BEFORE_START_MINS
+                    ):
+                        return None
+                except ValueError:
+                    pass
+
+        if db.get_resting_sell_contracts(mode, ticker, side) > Decimal("0.00"):
+            return None
+
+        quote = live_quote_override
+        if quote is None:
+            try:
+                quote = self.get_live_market_quote(ticker)
+            except Exception as exc:
+                logger.warning(
+                    "Auto-scalp skipped for %s (%s): live quote unavailable (%s)",
+                    ticker,
+                    side,
+                    exc,
+                )
+                return None
+
+        if side == "YES":
+            side_bid = quote.get("bid")
+            side_ask = quote.get("ask")
+        else:
+            side_bid = quote.get("no_bid")
+            if side_bid is None and quote.get("ask") is not None:
+                ask_val = float(quote["ask"])
+                if 0.0 < ask_val < 1.0:
+                    side_bid = round(1.0 - ask_val, 4)
+            side_ask = quote.get("no_ask")
+            if side_ask is None and quote.get("bid") is not None:
+                bid_val = float(quote["bid"])
+                if 0.0 < bid_val < 1.0:
+                    side_ask = round(1.0 - bid_val, 4)
+
+        is_frac = bool(ALLOW_FRACTIONAL_CONTRACTS) and (
+            bool(quote.get("fractional_enabled"))
+            or qty != qty.to_integral_value()
+        )
+        use_subcent = bool(SUBCENT_FEES) and is_frac
+        entry_fee_override = Decimal(str(row["fee_dollars"] or "0.00"))
+        is_maker_entry = str(row["order_style"] or "maker").lower() == "maker"
+        entry_coeff = (
+            KALSHI_SPORTS_MAKER_FEE_COEFF
+            if is_maker_entry
+            else KALSHI_TAKER_FEE_COEFF
+        )
+
+        scalp = compute_scalp_target(
+            entry_price,
+            qty,
+            fair_prob,
+            side_bid,
+            side_ask,
+            min_profit_cents=SCALP_MIN_PROFIT_CENTS,
+            fee_coeff=KALSHI_SPORTS_MAKER_FEE_COEFF,
+            entry_fee_coeff=entry_coeff,
+            entry_fee_override=entry_fee_override,
+            subcent=use_subcent,
+        )
+        if not scalp["eligible"]:
+            return None
+
+        res = self.close_position(
+            ticker,
+            side,
+            float(qty),
+            float(scalp["target_price"]),
+            post_only=True,
+            parent_order_id=int(row["id"]),
+            strategy_name="auto_scalp",
+            live_quote_override=quote,
+        )
+        return res if res.get("ok") else None
 
     def place_guarded_order(
         self,
@@ -1401,6 +2007,8 @@ class KalshiClient:
         eff_min_net_edge = strat.min_net_edge if min_net_edge is None else min_net_edge
         eff_fee_coeff = strat.maker_fee_rate if eff_prefer_maker else strat.taker_fee_coeff
 
+        paper_result: dict[str, Any] | None = None
+        paper_auto_scalp: tuple[int, dict[str, Any]] | None = None
         with self._order_lock:
             max_cost_dec = Decimal(str(max_cost)).quantize(Decimal("0.01"))
             if max_cost_dec <= Decimal("0.00"):
@@ -1679,7 +2287,9 @@ class KalshiClient:
                 )
                 if not skip_edge_lookup:
                     db.set_edge_status(ticker, "placed", side=norm_side)
-                return {
+                if paper_status == "filled":
+                    paper_auto_scalp = (paper_id, live_quote)
+                paper_result = {
                     "ok": True,
                     "mode": "paper",
                     "side": norm_side,
@@ -1691,68 +2301,78 @@ class KalshiClient:
                     "cost": f"{cost:.2f}",
                     "order_id": f"PAPER-{paper_id}",
                 }
-
-            if norm_side == "YES":
-                book_side = "bid"
-                book_price = price
             else:
-                book_side = "ask"
-                book_price = (Decimal("1.00") - price).quantize(Decimal("0.01"))
+                if norm_side == "YES":
+                    book_side = "bid"
+                    book_price = price
+                else:
+                    book_side = "ask"
+                    book_price = (Decimal("1.00") - price).quantize(Decimal("0.01"))
 
-            payload: dict[str, Any] = {
-                "ticker": ticker,
-                "side": book_side,
-                "count": f"{contracts_dec:.2f}",
-                "price": f"{book_price:.4f}",
-                "time_in_force": "good_till_canceled",
-                "self_trade_prevention_type": "taker_at_cross",
-                "client_order_id": str(uuid.uuid4()),
-            }
-            if eff_prefer_maker:
-                payload["post_only"] = True
+                payload: dict[str, Any] = {
+                    "ticker": ticker,
+                    "side": book_side,
+                    "count": f"{contracts_dec:.2f}",
+                    "price": f"{book_price:.4f}",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross",
+                    "client_order_id": str(uuid.uuid4()),
+                }
+                if eff_prefer_maker:
+                    payload["post_only"] = True
 
-            try:
-                res = self._post_order_with_shard_retry(
-                    ticker, payload, cost + fee_total
+                try:
+                    res = self._post_order_with_shard_retry(
+                        ticker, payload, cost + fee_total
+                    )
+                except RuntimeError as exc:
+                    return {"ok": False, "error": str(exc)}
+
+                order_id = res.get("order_id") or res.get("order", {}).get("order_id")
+                db.record_order(
+                    ticker=ticker,
+                    env="prod",
+                    side=norm_side.lower(),
+                    price=f"{price:.2f}",
+                    contracts=contracts_dec,
+                    cost=f"{cost:.2f}",
+                    fair_prob=fair_prob,
+                    order_id=order_id,
+                    strategy=strat.name,
+                    order_style=order_style,
+                    fee_dollars=fee_str,
+                    sport=edge_sport,
+                    market_type=edge_market_type,
+                    matchup=edge_matchup,
+                    commence_time=edge_commence_time,
+                    team=edge_team,
+                    book_source=edge_source,
+                    kalshi_ask=float(side_ask),
+                    net_edge=round(net_edge, 6),
+                    expected_ev_dollars=f"{expected_ev:.2f}",
                 )
-            except RuntimeError as exc:
-                return {"ok": False, "error": str(exc)}
+                if not skip_edge_lookup:
+                    db.set_edge_status(ticker, "placed", side=norm_side)
+                return {
+                    "ok": True,
+                    "mode": "prod",
+                    "side": norm_side,
+                    "style": order_style,
+                    "price": f"{price:.2f}",
+                    "contracts": contracts_out,
+                    "cost": f"{cost:.2f}",
+                    "order_id": order_id,
+                }
 
-            order_id = res.get("order_id") or res.get("order", {}).get("order_id")
-            db.record_order(
-                ticker=ticker,
-                env="prod",
-                side=norm_side.lower(),
-                price=f"{price:.2f}",
-                contracts=contracts_dec,
-                cost=f"{cost:.2f}",
-                fair_prob=fair_prob,
-                order_id=order_id,
-                strategy=strat.name,
-                order_style=order_style,
-                fee_dollars=fee_str,
-                sport=edge_sport,
-                market_type=edge_market_type,
-                matchup=edge_matchup,
-                commence_time=edge_commence_time,
-                team=edge_team,
-                book_source=edge_source,
-                kalshi_ask=float(side_ask),
-                net_edge=round(net_edge, 6),
-                expected_ev_dollars=f"{expected_ev:.2f}",
-            )
-            if not skip_edge_lookup:
-                db.set_edge_status(ticker, "placed", side=norm_side)
-            return {
-                "ok": True,
-                "mode": "prod",
-                "side": norm_side,
-                "style": order_style,
-                "price": f"{price:.2f}",
-                "contracts": contracts_out,
-                "cost": f"{cost:.2f}",
-                "order_id": order_id,
-            }
+        if paper_result is not None:
+            if paper_auto_scalp is not None and AUTO_SCALP_ENABLED:
+                self.maybe_submit_auto_scalp(
+                    "paper",
+                    paper_order_id=paper_auto_scalp[0],
+                    live_quote_override=paper_auto_scalp[1],
+                )
+            return paper_result
+        return {"ok": False, "error": "Unexpected order state"}
 
     def place_pair_leg_order(
         self,

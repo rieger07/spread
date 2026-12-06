@@ -125,11 +125,18 @@ def sync_prod_settlements(
     order_fetcher: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, int]:
     """Verify prod order fill state and settle against finalized Kalshi market outcomes."""
-    active = db.get_prod_orders(("open", "filled"))
-    if not active:
+    open_sells = db.get_prod_orders(("open",), order_action="sell")
+    active_buys = db.get_prod_orders(("open", "filled"), order_action="buy")
+    if not open_sells and not active_buys:
         return {"checked": 0, "settled": 0, "filled": 0, "canceled": 0}
 
-    tickers = sorted({str(r["kalshi_ticker"]) for r in active if r["kalshi_ticker"]})
+    tickers = sorted(
+        {
+            str(r["kalshi_ticker"])
+            for r in [*open_sells, *active_buys]
+            if r["kalshi_ticker"]
+        }
+    )
     eff_order_fetcher = order_fetcher
     if batch_fetcher is not None:
         markets_by_ticker = batch_fetcher(tickers)
@@ -145,6 +152,67 @@ def sync_prod_settlements(
     filled_count = 0
     canceled_count = 0
 
+    for srow in open_sells:
+        s_ticker = str(srow["kalshi_ticker"])
+        s_order_id = str(srow["kalshi_order_id"] or "")
+        s_handled = False
+        if s_order_id and eff_order_fetcher is not None:
+            s_info = eff_order_fetcher(s_order_id)
+            if s_info is not None:
+                s_status = str(s_info.get("status") or "").strip().lower()
+                s_fill = Decimal(str(s_info.get("fill_count") or "0")).quantize(
+                    Decimal("0.01")
+                )
+                s_fee_raw = s_info.get("fee_dollars")
+                s_orig = Decimal(str(srow["contracts"] or "0")).quantize(
+                    Decimal("0.01")
+                )
+                if s_fill == Decimal("0.00") and s_status in (
+                    "canceled",
+                    "cancelled",
+                    "expired",
+                ):
+                    db.mark_order_canceled(s_order_id)
+                    canceled_count += 1
+                    s_handled = True
+                elif s_fill > Decimal("0.00") and (
+                    s_status == "executed" or s_fill >= s_orig
+                ):
+                    sell_price = Decimal(str(srow["price_dollars"])).quantize(
+                        Decimal("0.01")
+                    )
+                    sell_side = str(srow["side"] or "yes").strip().upper()
+                    exit_fee = (
+                        Decimal(str(s_fee_raw))
+                        if s_fee_raw is not None
+                        else Decimal(str(srow["fee_dollars"] or "0.00"))
+                    )
+                    pnl = db.close_prod_position(
+                        s_ticker,
+                        sell_price,
+                        contracts=s_fill,
+                        exit_fee=exit_fee,
+                        side=sell_side,
+                        closed_at=now,
+                    )
+                    db.mark_order_executed(
+                        s_order_id,
+                        pnl_dollars=f"{pnl:.2f}" if pnl is not None else None,
+                        executed_at=now,
+                        fee_dollars=format_fee_dollars(exit_fee),
+                    )
+                    filled_count += 1
+                    s_handled = True
+        if not s_handled and s_order_id:
+            sm = markets_by_ticker.get(s_ticker)
+            if sm and str(sm.get("status") or "").strip().lower() in (
+                "finalized",
+                "settled",
+            ):
+                db.mark_order_canceled(s_order_id)
+                canceled_count += 1
+
+    active = db.get_prod_orders(("open", "filled"), order_action="buy")
     for row in active:
         ticker = str(row["kalshi_ticker"])
         row_status = str(row["status"] or "open").strip().lower()
@@ -624,7 +692,10 @@ def _summarize_bucket(label: str, items: list[dict[str, Any]]) -> dict[str, Any]
     wins = sum(1 for x in items if (x["pnl_float"] or 0.0) > 0.0)
     losses = sum(1 for x in items if (x["pnl_float"] or 0.0) < 0.0)
     staked = sum((Decimal(x["cost"]) + Decimal(x["fee"]) for x in items), Decimal("0.00"))
-    fees = sum((Decimal(x["fee"]) for x in items), Decimal("0.00"))
+    fees = sum(
+        (Decimal(x["fee"]) + Decimal(x.get("exit_fee") or "0.00") for x in items),
+        Decimal("0.00"),
+    )
     pnl = sum((Decimal(x["pnl"]) for x in items if x["pnl"] is not None), Decimal("0.00"))
     exp_ev = sum((Decimal(x["expected_ev"]) for x in items), Decimal("0.00")).quantize(
         Decimal("0.01")
@@ -753,6 +824,74 @@ def _build_execution_rows(all_items: list[dict[str, Any]]) -> list[dict[str, Any
     return rows
 
 
+def _build_scalp_vs_hold_rows(settled: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups = [
+        ("Scalped (Closed)", "closed", [x for x in settled if x["status"] == "closed"]),
+        ("Held (Settled)", "settled", [x for x in settled if x["status"] == "settled"]),
+        ("All Completed", "all", settled),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, cohort_key, subset in groups:
+        base = _summarize_bucket(label, subset)
+        pnl_float = float(base["pnl_float"])
+        ev_float = float(base["expected_ev_float"])
+        pnl_vs_ev = round(pnl_float - ev_float, 2)
+        ev_capture_pct = (
+            round((pnl_float / ev_float) * 100.0, 1)
+            if abs(ev_float) >= 0.01
+            else None
+        )
+
+        lh_vals: list[float] = []
+        for x in subset:
+            s_dt = _parse_iso_dt(x.get("settled_at"))
+            c_dt = _parse_iso_dt(x.get("created_at"))
+            f_dt = _parse_iso_dt(x.get("filled_at"))
+            start_dt = f_dt if (f_dt is not None and s_dt is not None and f_dt <= s_dt) else c_dt
+            if start_dt is not None and s_dt is not None and s_dt >= start_dt:
+                lh_vals.append((s_dt - start_dt).total_seconds() / 3600.0)
+
+        avg_lockup_hours = round(sum(lh_vals) / len(lh_vals), 1) if lh_vals else None
+        roi_pct = base["roi_pct"]
+        if avg_lockup_hours is not None and avg_lockup_hours > 0.0:
+            wt = round(168.0 / avg_lockup_hours, 2)
+            at = round(8760.0 / avg_lockup_hours, 1)
+            weekly_turnover: float | None = wt
+            annualized_turnover: float | None = at
+            weekly_roi_pct = (
+                round(float(roi_pct) * wt, 1)
+                if roi_pct is not None
+                else None
+            )
+            annualized_roi_pct = (
+                round(float(roi_pct) * at, 1)
+                if roi_pct is not None
+                else None
+            )
+        else:
+            weekly_turnover = None
+            annualized_turnover = None
+            weekly_roi_pct = None
+            annualized_roi_pct = None
+
+        rows.append(
+            {
+                **base,
+                "cohort_key": cohort_key,
+                "pnl_vs_ev": f"{pnl_vs_ev:+.2f}",
+                "pnl_vs_ev_float": pnl_vs_ev,
+                "pnl_vs_ev_positive": pnl_vs_ev >= 0.0,
+                "ev_capture_pct": ev_capture_pct,
+                "avg_lockup_hours": avg_lockup_hours,
+                "weekly_turnover": weekly_turnover,
+                "annualized_turnover": annualized_turnover,
+                "weekly_roi_pct": weekly_roi_pct,
+                "annualized_roi_pct": annualized_roi_pct,
+            }
+        )
+    return rows
+
+
 def _build_proof_report(
     all_items: list[dict[str, Any]],
     *,
@@ -788,7 +927,7 @@ def _build_proof_report(
         q = max(0.0, float(x["contracts"]))
         p_entry = min(0.99, max(0.01, float(x["price"])))
         p_model = min(0.99, max(0.01, float(x["fair_prob"]) / 100.0))
-        fee_v = float(x["fee"])
+        fee_v = float(x["fee"]) + float(x.get("exit_fee") or 0.0)
         cost_v = float(x["cost"])
         total_fees += fee_v
         total_staked += cost_v + fee_v
@@ -1160,6 +1299,7 @@ def _build_proof_report(
     )
 
     execution_rows = _build_execution_rows(all_items)
+    scalp_vs_hold = _build_scalp_vs_hold_rows(settled)
     maker_exec = next((r for r in execution_rows if r["label"] == "Maker"), {})
     all_exec = next((r for r in execution_rows if r["label"] == "All"), {})
 
@@ -1309,6 +1449,7 @@ def _build_proof_report(
         "lead_time_buckets": lead_time_buckets,
         "source_depth_rows": source_depth_rows,
         "execution_rows": execution_rows,
+        "scalp_vs_hold": scalp_vs_hold,
         "readiness": {
             "criteria": criteria,
             "passed_count": passed_count,

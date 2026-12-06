@@ -785,11 +785,7 @@ def _tab_context(
                 db.get_open_edges(status=active_edge_view), sort_by=active_sort
             )
     elif active_tab == "positions":
-        ctx["positions"] = kalshi_client.list_active_positions()
-        ctx["is_paper"] = kalshi_mod.TRADING_MODE == "paper"
-        ctx["paper_stats"] = (
-            db.get_paper_stats() if kalshi_mod.TRADING_MODE == "paper" else None
-        )
+        ctx.update(_positions_context())
     elif active_tab == "orders":
         ctx["orders"] = kalshi_client.list_resting_orders()
     elif active_tab == "history":
@@ -1395,17 +1391,34 @@ def restore_pair(
     )
 
 
+def _positions_context(
+    *,
+    flash: str | None = None,
+    flash_ok: bool = True,
+) -> dict[str, Any]:
+    is_paper = kalshi_mod.TRADING_MODE == "paper"
+    ctx: dict[str, Any] = {
+        "positions": kalshi_client.list_active_positions(),
+        "is_paper": is_paper,
+        "paper_stats": db.get_paper_stats() if is_paper else None,
+        "auto_scalp_enabled": bool(kalshi_mod.AUTO_SCALP_ENABLED),
+        "scalp_min_profit_cents": int(kalshi_mod.SCALP_MIN_PROFIT_CENTS),
+        "scalp_cancel_before_start_mins": int(
+            kalshi_mod.SCALP_CANCEL_BEFORE_START_MINS
+        ),
+    }
+    if flash is not None:
+        ctx["flash"] = flash
+        ctx["flash_ok"] = flash_ok
+    return ctx
+
+
 @app.get("/positions", response_class=HTMLResponse)
 def positions_partial(request: Request):
-    is_paper = kalshi_mod.TRADING_MODE == "paper"
     return templates.TemplateResponse(
         request,
         "partials/positions.html",
-        {
-            "positions": kalshi_client.list_active_positions(),
-            "is_paper": is_paper,
-            "paper_stats": db.get_paper_stats() if is_paper else None,
-        },
+        _positions_context(),
     )
 
 
@@ -1424,6 +1437,16 @@ def positions_live():
             "bid_cents": str(p.get("bid_cents") or "—"),
             "ask_cents": str(p.get("ask_cents") or "—"),
             "suggested_exit": str(p.get("suggested_exit") or ""),
+            "scalp_price": str(p.get("scalp_price") or ""),
+            "scalp_cents": int(p.get("scalp_cents") or 0),
+            "scalp_profit_cents": int(p.get("scalp_profit_cents") or 0),
+            "scalp_net_profit": str(p.get("scalp_net_profit") or "+0.00"),
+            "scalp_net_positive": bool(p.get("scalp_net_positive", True)),
+            "scalp_roi_pct": float(p.get("scalp_roi_pct") or 0.0),
+            "scalp_total_fee": str(p.get("scalp_total_fee") or "0.00"),
+            "scalp_eligible": bool(p.get("scalp_eligible", False)),
+            "resting_exit_qty": str(p.get("resting_exit_qty") or ""),
+            "resting_exit_price": str(p.get("resting_exit_price") or ""),
         }
     return JSONResponse({"positions": pos_map})
 
@@ -1434,13 +1457,10 @@ def sync_paper_positions(request: Request):
         return templates.TemplateResponse(
             request,
             "partials/positions.html",
-            {
-                "positions": kalshi_client.list_active_positions(),
-                "is_paper": False,
-                "paper_stats": None,
-                "flash": "Paper sync is only available in PAPER mode.",
-                "flash_ok": False,
-            },
+            _positions_context(
+                flash="Paper sync is only available in PAPER mode.",
+                flash_ok=False,
+            ),
         )
     res = paper.settle_paper_markets()
     msg = (
@@ -1450,13 +1470,7 @@ def sync_paper_positions(request: Request):
     return templates.TemplateResponse(
         request,
         "partials/positions.html",
-        {
-            "positions": kalshi_client.list_active_positions(),
-            "is_paper": True,
-            "paper_stats": db.get_paper_stats(),
-            "flash": msg,
-            "flash_ok": True,
-        },
+        _positions_context(flash=msg, flash_ok=True),
         headers={"HX-Trigger": "statsUpdated"},
     )
 
@@ -1468,9 +1482,16 @@ def close_position_route(
     side: str = Form("YES"),
     contracts: float = Form(...),
     price: float = Form(...),
+    post_only: bool = Form(False),
 ):
     try:
-        res = kalshi_client.close_position(ticker, side, contracts, price)
+        res = kalshi_client.close_position(
+            ticker,
+            side,
+            contracts,
+            price,
+            post_only=post_only,
+        )
     except Exception:
         logger.exception("Unexpected error closing position for %s", ticker)
         res = {
@@ -1478,22 +1499,24 @@ def close_position_route(
             "error": "Internal error closing position; check server logs.",
         }
 
-    msg = (
-        f"Posted exit: SELL {res['contracts']}x {side} {ticker} @ ${res['price']} — ID: {res['order_id']}"
-        if res["ok"]
-        else f"Close failed: {res['error']}"
-    )
-    is_paper = kalshi_mod.TRADING_MODE == "paper"
+    if res["ok"]:
+        if res.get("post_only"):
+            msg = (
+                f"Listed maker exit: SELL {res['contracts']}x {side} {ticker} "
+                f"@ ${res['price']} (post-only, fee ${res.get('fee', '0.00')}) — ID: {res['order_id']}"
+            )
+        else:
+            msg = (
+                f"Posted exit: SELL {res['contracts']}x {side} {ticker} "
+                f"@ ${res['price']} — ID: {res['order_id']}"
+            )
+    else:
+        msg = f"Close failed: {res['error']}"
+
     return templates.TemplateResponse(
         request,
         "partials/positions.html",
-        {
-            "positions": kalshi_client.list_active_positions(),
-            "is_paper": is_paper,
-            "paper_stats": db.get_paper_stats() if is_paper else None,
-            "flash": msg,
-            "flash_ok": res["ok"],
-        },
+        _positions_context(flash=msg, flash_ok=bool(res["ok"])),
         headers={"HX-Trigger": "statsUpdated"},
     )
 

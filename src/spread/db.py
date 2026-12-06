@@ -85,6 +85,11 @@ def init_db() -> None:
                 closing_captured_at TEXT,
                 settled_pnl_dollars TEXT,
                 settlement_result TEXT,
+                order_action TEXT NOT NULL DEFAULT 'buy',
+                parent_order_id INTEGER,
+                exit_price_dollars TEXT,
+                exit_fee_dollars TEXT NOT NULL DEFAULT '0.00',
+                post_only INTEGER NOT NULL DEFAULT 0,
                 filled_at TEXT,
                 settled_at TEXT,
                 created_at TEXT NOT NULL
@@ -115,6 +120,11 @@ def init_db() -> None:
                 settlement_result TEXT,
                 closing_price REAL,
                 closing_captured_at TEXT,
+                order_action TEXT NOT NULL DEFAULT 'buy',
+                parent_order_id INTEGER,
+                exit_price_dollars TEXT,
+                exit_fee_dollars TEXT NOT NULL DEFAULT '0.00',
+                post_only INTEGER NOT NULL DEFAULT 0,
                 filled_at TEXT,
                 settled_at TEXT,
                 created_at TEXT NOT NULL
@@ -264,6 +274,11 @@ def init_db() -> None:
             ("closing_captured_at", "TEXT"),
             ("settled_pnl_dollars", "TEXT"),
             ("settlement_result", "TEXT"),
+            ("order_action", "TEXT NOT NULL DEFAULT 'buy'"),
+            ("parent_order_id", "INTEGER"),
+            ("exit_price_dollars", "TEXT"),
+            ("exit_fee_dollars", "TEXT NOT NULL DEFAULT '0.00'"),
+            ("post_only", "INTEGER NOT NULL DEFAULT 0"),
             ("filled_at", "TEXT"),
             ("settled_at", "TEXT"),
         ]
@@ -291,6 +306,11 @@ def init_db() -> None:
             ("net_edge_at_bet", "REAL"),
             ("expected_ev_dollars", "TEXT"),
             ("closing_captured_at", "TEXT"),
+            ("order_action", "TEXT NOT NULL DEFAULT 'buy'"),
+            ("parent_order_id", "INTEGER"),
+            ("exit_price_dollars", "TEXT"),
+            ("exit_fee_dollars", "TEXT NOT NULL DEFAULT '0.00'"),
+            ("post_only", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, col_def in paper_migrations:
             if col_name not in paper_cols:
@@ -366,10 +386,14 @@ def init_db() -> None:
                 ON edges(status, commence_time);
             CREATE INDEX IF NOT EXISTS idx_orders_env_status_created
                 ON orders(env, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_orders_action_status
+                ON orders(env, order_action, status);
             CREATE INDEX IF NOT EXISTS idx_orders_kalshi_order_id
                 ON orders(kalshi_order_id);
             CREATE INDEX IF NOT EXISTS idx_paper_orders_status_created
                 ON paper_orders(status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_paper_orders_action_status
+                ON paper_orders(order_action, status);
             CREATE INDEX IF NOT EXISTS idx_paper_orders_ticker_status
                 ON paper_orders(kalshi_ticker, status);
             CREATE INDEX IF NOT EXISTS idx_pair_opportunities_status_commence
@@ -738,6 +762,7 @@ def get_active_ticker_contracts(mode: str, tickers: list[str]) -> dict[str, Deci
                 f"""
                 SELECT kalshi_ticker, contracts FROM paper_orders
                 WHERE kalshi_ticker IN ({placeholders})
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND status IN ('resting', 'filled')
                 """,
                 unique,
@@ -748,6 +773,7 @@ def get_active_ticker_contracts(mode: str, tickers: list[str]) -> dict[str, Deci
                 SELECT kalshi_ticker, contracts FROM orders
                 WHERE env = 'prod'
                   AND kalshi_ticker IN ({placeholders})
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND COALESCE(status, 'open') IN ('open', 'filled')
                 """,
                 unique,
@@ -797,6 +823,7 @@ def get_local_daily_spend(mode: str) -> Decimal:
                 """
                 SELECT cost_dollars, fee_dollars FROM paper_orders
                 WHERE status != 'canceled'
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND date(created_at, 'localtime') = date('now', 'localtime')
                 """
             ).fetchall()
@@ -813,6 +840,7 @@ def get_local_daily_spend(mode: str) -> Decimal:
                 SELECT cost_dollars FROM orders
                 WHERE env = 'prod'
                   AND COALESCE(status, 'open') != 'canceled'
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND date(created_at, 'localtime') = date('now', 'localtime')
                 """
             ).fetchall()
@@ -822,12 +850,14 @@ def get_local_daily_spend(mode: str) -> Decimal:
 
 
 def has_active_paper_exposure(ticker: str) -> bool:
-    """Return True if a resting or filled paper order exists for ticker."""
+    """Return True if a resting or filled paper buy order exists for ticker."""
     with get_conn() as conn:
         row = conn.execute(
             """
             SELECT 1 FROM paper_orders
-            WHERE kalshi_ticker = ? AND status IN ('resting', 'filled')
+            WHERE kalshi_ticker = ?
+              AND COALESCE(order_action, 'buy') = 'buy'
+              AND status IN ('resting', 'filled')
             LIMIT 1
             """,
             (ticker,),
@@ -836,16 +866,20 @@ def has_active_paper_exposure(ticker: str) -> bool:
 
 
 def get_paper_cash() -> Decimal:
-    """Compute paper cash: starting bankroll minus open/filled cost+fees plus realized PnL."""
+    """Compute paper cash: starting bankroll minus open/filled buy cost+fees plus realized PnL."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT cost_dollars, fee_dollars, settled_pnl_dollars, status FROM paper_orders"
+            """
+            SELECT cost_dollars, fee_dollars, settled_pnl_dollars, status,
+                   COALESCE(order_action, 'buy') AS order_action
+            FROM paper_orders
+            """
         ).fetchall()
     locked_cost = sum(
         (
             Decimal(r["cost_dollars"]) + Decimal(r["fee_dollars"] or "0.00")
             for r in rows
-            if r["status"] in ("resting", "filled")
+            if r["order_action"] == "buy" and r["status"] in ("resting", "filled")
         ),
         Decimal("0.00"),
     )
@@ -853,7 +887,8 @@ def get_paper_cash() -> Decimal:
         (
             Decimal(r["settled_pnl_dollars"])
             for r in rows
-            if r["status"] in ("closed", "settled")
+            if r["order_action"] == "buy"
+            and r["status"] in ("closed", "settled")
             and r["settled_pnl_dollars"] is not None
         ),
         Decimal("0.00"),
@@ -1027,8 +1062,12 @@ def record_order(
     kalshi_ask: float | None = None,
     net_edge: float | None = None,
     expected_ev_dollars: str | None = None,
+    order_action: str = "buy",
+    parent_order_id: int | None = None,
+    post_only: bool = False,
 ) -> None:
     now = datetime.now(UTC).isoformat()
+    norm_action = "sell" if str(order_action).strip().lower() == "sell" else "buy"
     contracts_dec = _parse_contracts(contracts)
     contracts_val = _db_contracts_value(contracts_dec)
     with get_conn() as conn:
@@ -1049,8 +1088,8 @@ def record_order(
                 sport, market_type, matchup, commence_time, book_source,
                 price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
                 fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
-                kalshi_order_id, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                kalshi_order_id, status, order_action, parent_order_id, post_only, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
             """,
             (
                 ticker,
@@ -1073,6 +1112,9 @@ def record_order(
                 eff_net_edge,
                 eff_ev,
                 order_id,
+                norm_action,
+                parent_order_id,
+                1 if post_only else 0,
                 now,
             ),
         )
@@ -1138,6 +1180,28 @@ def mark_order_filled(order_id: str, filled_at: str | None = None) -> None:
         )
 
 
+def mark_order_executed(
+    order_id: str,
+    pnl_dollars: str | None = None,
+    executed_at: str | None = None,
+    fee_dollars: str | None = None,
+) -> None:
+    now = executed_at or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = 'executed',
+                filled_at = COALESCE(filled_at, ?),
+                settled_at = COALESCE(settled_at, ?),
+                settled_pnl_dollars = COALESCE(?, settled_pnl_dollars),
+                fee_dollars = COALESCE(?, fee_dollars)
+            WHERE kalshi_order_id = ?
+            """,
+            (now, now, pnl_dollars, fee_dollars, order_id),
+        )
+
+
 def record_paper_order(
     ticker: str,
     strategy: str,
@@ -1160,8 +1224,12 @@ def record_paper_order(
     kalshi_ask: float | None = None,
     net_edge: float | None = None,
     expected_ev_dollars: str | None = None,
+    order_action: str = "buy",
+    parent_order_id: int | None = None,
+    post_only: bool = False,
 ) -> int:
     now = datetime.now(UTC).isoformat()
+    norm_action = "sell" if str(order_action).strip().lower() == "sell" else "buy"
     eff_filled_at = (now if status == "filled" else None) if filled_at is None else filled_at
     contracts_dec = _parse_contracts(contracts)
     contracts_val = _db_contracts_value(contracts_dec)
@@ -1183,8 +1251,8 @@ def record_paper_order(
                 sport, market_type, matchup, commence_time, book_source,
                 price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
                 fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
-                status, filled_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, order_action, parent_order_id, post_only, filled_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ticker,
@@ -1206,6 +1274,9 @@ def record_paper_order(
                 eff_net_edge,
                 eff_ev,
                 status,
+                norm_action,
+                parent_order_id,
+                1 if post_only else 0,
                 eff_filled_at,
                 now,
             ),
@@ -1225,6 +1296,26 @@ def mark_paper_order_filled(order_id: int, filled_at: str | None = None) -> None
             WHERE id = ? AND status = 'resting'
             """,
             (now, order_id),
+        )
+
+
+def mark_paper_order_executed(
+    order_id: int,
+    pnl_dollars: str | None = None,
+    executed_at: str | None = None,
+) -> None:
+    now = executed_at or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE paper_orders
+            SET status = 'executed',
+                filled_at = COALESCE(filled_at, ?),
+                settled_at = COALESCE(settled_at, ?),
+                settled_pnl_dollars = COALESCE(?, settled_pnl_dollars)
+            WHERE id = ? AND status = 'resting'
+            """,
+            (now, now, pnl_dollars, order_id),
         )
 
 
@@ -1251,19 +1342,120 @@ def settle_paper_order(
         )
 
 
-def get_paper_orders(statuses: tuple[str, ...] = ("resting",)) -> list[sqlite3.Row]:
+def get_paper_orders(
+    statuses: tuple[str, ...] = ("resting",),
+    *,
+    order_action: str | None = None,
+) -> list[sqlite3.Row]:
     placeholders = ",".join("?" for _ in statuses)
+    query = f"SELECT * FROM paper_orders WHERE status IN ({placeholders})"
+    params: list[Any] = list(statuses)
+    if order_action is not None:
+        query += " AND COALESCE(order_action, 'buy') = ?"
+        params.append(order_action.strip().lower())
+    query += " ORDER BY id DESC"
     with get_conn() as conn:
-        return conn.execute(
-            f"SELECT * FROM paper_orders WHERE status IN ({placeholders}) ORDER BY id DESC",
-            statuses,
-        ).fetchall()
+        return conn.execute(query, params).fetchall()
 
 
 def get_paper_order(order_id: int) -> sqlite3.Row | None:
     with get_conn() as conn:
         return conn.execute(
             "SELECT * FROM paper_orders WHERE id = ?", (order_id,)
+        ).fetchone()
+
+
+def get_resting_sell_contracts(
+    mode: str,
+    ticker: str,
+    side: str,
+    *,
+    exclude_order_id: int | str | None = None,
+) -> Decimal:
+    """Return total resting SELL contracts on (ticker, side) for paper or prod."""
+    norm_side = side.strip().upper()
+    with get_conn() as conn:
+        if mode == "paper":
+            query = (
+                "SELECT contracts FROM paper_orders "
+                "WHERE kalshi_ticker = ? AND UPPER(side) = ? "
+                "AND status = 'resting' AND COALESCE(order_action, 'buy') = 'sell'"
+            )
+            params: list[Any] = [ticker, norm_side]
+            if exclude_order_id is not None:
+                query += " AND id != ?"
+                params.append(int(exclude_order_id))
+        else:
+            query = (
+                "SELECT contracts FROM orders "
+                "WHERE env = 'prod' AND kalshi_ticker = ? AND UPPER(side) = ? "
+                "AND COALESCE(status, 'open') = 'open' AND COALESCE(order_action, 'buy') = 'sell'"
+            )
+            params = [ticker, norm_side]
+            if exclude_order_id is not None:
+                query += " AND kalshi_order_id != ?"
+                params.append(str(exclude_order_id))
+        rows = conn.execute(query, params).fetchall()
+    return sum((_parse_contracts(r["contracts"]) for r in rows), Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+
+
+def get_filled_buy_contracts(mode: str, ticker: str, side: str) -> Decimal:
+    """Return total filled BUY contracts on (ticker, side)."""
+    norm_side = side.strip().upper()
+    with get_conn() as conn:
+        if mode == "paper":
+            rows = conn.execute(
+                """
+                SELECT contracts FROM paper_orders
+                WHERE kalshi_ticker = ? AND UPPER(side) = ?
+                  AND status = 'filled' AND COALESCE(order_action, 'buy') = 'buy'
+                """,
+                (ticker, norm_side),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT contracts FROM orders
+                WHERE env = 'prod' AND kalshi_ticker = ? AND UPPER(side) = ?
+                  AND COALESCE(status, 'open') = 'filled'
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                """,
+                (ticker, norm_side),
+            ).fetchall()
+    return sum((_parse_contracts(r["contracts"]) for r in rows), Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+
+
+def get_active_buy_order_for_ticker(
+    mode: str, ticker: str, side: str
+) -> sqlite3.Row | None:
+    """Return the most recent active BUY order row for (ticker, side)."""
+    norm_side = side.strip().upper()
+    with get_conn() as conn:
+        if mode == "paper":
+            return conn.execute(
+                """
+                SELECT * FROM paper_orders
+                WHERE kalshi_ticker = ? AND UPPER(side) = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status = 'filled'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (ticker, norm_side),
+            ).fetchone()
+        return conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE env = 'prod' AND kalshi_ticker = ? AND UPPER(side) = ?
+              AND COALESCE(order_action, 'buy') = 'buy'
+              AND COALESCE(status, 'open') IN ('filled', 'open')
+            ORDER BY CASE WHEN COALESCE(status, 'open') = 'filled' THEN 0 ELSE 1 END, id DESC
+            LIMIT 1
+            """,
+            (ticker, norm_side),
         ).fetchone()
 
 
@@ -1309,97 +1501,171 @@ def cancel_paper_order(order_id: int) -> None:
         )
 
 
-def close_paper_position(
-    ticker: str,
+def _close_position_fifo(
+    conn: sqlite3.Connection,
+    table: str,
+    rows: list[sqlite3.Row],
     exit_price: Decimal,
-    contracts: int | float | Decimal | None = None,
+    to_close: Decimal,
+    exit_fee: Decimal,
+    now: str,
+    *,
+    is_prod: bool,
 ) -> Decimal:
-    """Close filled paper contracts FIFO (all or a partial quantity) and return realized PnL."""
-    now = datetime.now(UTC).isoformat()
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM paper_orders
-            WHERE kalshi_ticker = ? AND status = 'filled'
-            ORDER BY id ASC
-            """,
-            (ticker,),
-        ).fetchall()
-        total_filled = sum((_parse_contracts(r["contracts"]) for r in rows), Decimal("0.00"))
-        if total_filled <= Decimal("0.00"):
-            raise ValueError(f"No filled paper position found for {ticker}")
+    exit_fee_dec = Decimal(str(exit_fee or "0.00"))
+    exit_fee_quant = (
+        Decimal("0.0001")
+        if exit_fee_dec != exit_fee_dec.quantize(Decimal("0.01"))
+        else Decimal("0.01")
+    )
+    remaining = to_close
+    remaining_exit_fee = exit_fee_dec
+    total_pnl = Decimal("0.00")
 
-        to_close = total_filled if contracts is None else _parse_contracts(contracts)
-        if to_close <= Decimal("0.00") or to_close > total_filled:
-            raise ValueError(
-                f"Requested close qty {format_contracts(to_close)} exceeds open paper position {format_contracts(total_filled)}"
+    for r in rows:
+        if remaining <= Decimal("0.00"):
+            break
+        row_qty = _parse_contracts(r["contracts"])
+        if row_qty <= Decimal("0.00"):
+            continue
+        row_cost = Decimal(r["cost_dollars"])
+        row_fee = Decimal(r["fee_dollars"] or "0.00")
+        row_keys = set(r.keys())
+        prev_exit_fee = Decimal(
+            (r["exit_fee_dollars"] if "exit_fee_dollars" in row_keys else "0.00")
+            or "0.00"
+        )
+        take_qty = row_qty if row_qty <= remaining else remaining
+        if take_qty == remaining:
+            lot_exit_fee = remaining_exit_fee
+        else:
+            lot_exit_fee = (exit_fee_dec * take_qty / to_close).quantize(exit_fee_quant)
+        remaining_exit_fee -= lot_exit_fee
+
+        if row_qty <= remaining:
+            proceeds = (exit_price * row_qty).quantize(Decimal("0.01"))
+            tot_lot_exit_fee = prev_exit_fee + lot_exit_fee
+            pnl = (proceeds - row_cost - row_fee - tot_lot_exit_fee).quantize(
+                Decimal("0.01")
             )
-
-        remaining = to_close
-        total_pnl = Decimal("0.00")
-        for r in rows:
-            if remaining <= Decimal("0.00"):
-                break
-            row_qty = _parse_contracts(r["contracts"])
-            row_cost = Decimal(r["cost_dollars"])
-            row_fee = Decimal(r["fee_dollars"] or "0.00")
-            if row_qty <= remaining:
-                proceeds = (exit_price * row_qty).quantize(Decimal("0.01"))
-                pnl = (proceeds - row_cost - row_fee).quantize(Decimal("0.01"))
-                total_pnl += pnl
-                conn.execute(
-                    """
-                    UPDATE paper_orders
-                    SET status = 'closed', settled_pnl_dollars = ?, settled_at = ?
-                    WHERE id = ?
-                    """,
-                    (f"{pnl:.2f}", now, r["id"]),
-                )
-                remaining = (remaining - row_qty).quantize(Decimal("0.01"))
-            else:
-                kept_qty = (row_qty - remaining).quantize(Decimal("0.01"))
-                kept_cost = (Decimal(r["price_dollars"]) * kept_qty).quantize(
-                    Decimal("0.01")
-                )
-                closed_cost = (row_cost - kept_cost).quantize(Decimal("0.01"))
-                fee_quant = (
-                    Decimal("0.0001")
-                    if row_fee != row_fee.quantize(Decimal("0.01"))
-                    else Decimal("0.01")
-                )
-                closed_fee = (row_fee * remaining / row_qty).quantize(fee_quant)
-                kept_fee = row_fee - closed_fee
-                kept_fee_str = format_fee_dollars(kept_fee)
-                closed_fee_str = format_fee_dollars(closed_fee)
-                _, kept_ev = _derive_entry_metrics(
-                    str(r["price_dollars"]),
-                    kept_qty,
+            total_pnl += pnl
+            conn.execute(
+                f"""
+                UPDATE {table}
+                SET status = 'closed',
+                    settled_pnl_dollars = ?,
+                    exit_price_dollars = ?,
+                    exit_fee_dollars = ?,
+                    settled_at = ?
+                WHERE id = ?
+                """,
+                (
+                    f"{pnl:.2f}",
+                    f"{exit_price:.2f}",
+                    format_fee_dollars(tot_lot_exit_fee),
+                    now,
+                    r["id"],
+                ),
+            )
+            remaining = (remaining - row_qty).quantize(Decimal("0.01"))
+        else:
+            kept_qty = (row_qty - remaining).quantize(Decimal("0.01"))
+            kept_cost = (Decimal(r["price_dollars"]) * kept_qty).quantize(
+                Decimal("0.01")
+            )
+            closed_cost = (row_cost - kept_cost).quantize(Decimal("0.01"))
+            fee_quant = (
+                Decimal("0.0001")
+                if row_fee != row_fee.quantize(Decimal("0.01"))
+                else Decimal("0.01")
+            )
+            closed_fee = (row_fee * remaining / row_qty).quantize(fee_quant)
+            kept_fee = row_fee - closed_fee
+            kept_fee_str = format_fee_dollars(kept_fee)
+            closed_fee_str = format_fee_dollars(closed_fee)
+            _, kept_ev = _derive_entry_metrics(
+                str(r["price_dollars"]),
+                kept_qty,
+                kept_fee_str,
+                float(r["fair_prob_at_bet"]),
+            )
+            _, closed_ev = _derive_entry_metrics(
+                str(r["price_dollars"]),
+                remaining,
+                closed_fee_str,
+                float(r["fair_prob_at_bet"]),
+            )
+            proceeds = (exit_price * remaining).quantize(Decimal("0.01"))
+            pnl = (proceeds - closed_cost - closed_fee - lot_exit_fee).quantize(
+                Decimal("0.01")
+            )
+            total_pnl += pnl
+            conn.execute(
+                f"""
+                UPDATE {table}
+                SET contracts = ?, cost_dollars = ?, fee_dollars = ?, expected_ev_dollars = ?
+                WHERE id = ?
+                """,
+                (
+                    _db_contracts_value(kept_qty),
+                    f"{kept_cost:.2f}",
                     kept_fee_str,
-                    float(r["fair_prob_at_bet"]),
-                )
-                _, closed_ev = _derive_entry_metrics(
-                    str(r["price_dollars"]),
-                    remaining,
-                    closed_fee_str,
-                    float(r["fair_prob_at_bet"]),
-                )
-                proceeds = (exit_price * remaining).quantize(Decimal("0.01"))
-                pnl = (proceeds - closed_cost - closed_fee).quantize(Decimal("0.01"))
-                total_pnl += pnl
+                    kept_ev,
+                    r["id"],
+                ),
+            )
+            parent_val = (
+                (r["parent_order_id"] if "parent_order_id" in row_keys else None)
+                or (r["id"] if is_prod else None)
+            )
+            post_only_val = int(r["post_only"]) if "post_only" in row_keys else 0
+            if is_prod:
                 conn.execute(
                     """
-                    UPDATE paper_orders
-                    SET contracts = ?, cost_dollars = ?, fee_dollars = ?, expected_ev_dollars = ?
-                    WHERE id = ?
+                    INSERT INTO orders (
+                        kalshi_ticker, env, strategy, order_style, side, team,
+                        sport, market_type, matchup, commence_time, book_source,
+                        price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
+                        fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
+                        kalshi_order_id, status, settled_pnl_dollars,
+                        closing_price, closing_captured_at,
+                        order_action, parent_order_id, exit_price_dollars, exit_fee_dollars,
+                        post_only, filled_at, settled_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'closed', ?, ?, ?, 'buy', ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        _db_contracts_value(kept_qty),
-                        f"{kept_cost:.2f}",
-                        kept_fee_str,
-                        kept_ev,
-                        r["id"],
+                        r["kalshi_ticker"],
+                        r["env"],
+                        r["strategy"],
+                        r["order_style"],
+                        r["side"],
+                        r["team"] or "",
+                        r["sport"],
+                        r["market_type"],
+                        r["matchup"],
+                        r["commence_time"],
+                        r["book_source"] or "",
+                        r["price_dollars"],
+                        r["kalshi_ask_at_bet"],
+                        _db_contracts_value(remaining),
+                        f"{closed_cost:.2f}",
+                        closed_fee_str,
+                        r["fair_prob_at_bet"],
+                        r["net_edge_at_bet"],
+                        closed_ev,
+                        f"{pnl:.2f}",
+                        r["closing_price"],
+                        r["closing_captured_at"],
+                        parent_val,
+                        f"{exit_price:.2f}",
+                        format_fee_dollars(lot_exit_fee),
+                        post_only_val,
+                        r["filled_at"],
+                        now,
+                        r["created_at"],
                     ),
                 )
+            else:
                 conn.execute(
                     """
                     INSERT INTO paper_orders (
@@ -1408,8 +1674,10 @@ def close_paper_position(
                         price_dollars, kalshi_ask_at_bet, contracts, cost_dollars, fee_dollars,
                         fair_prob_at_bet, net_edge_at_bet, expected_ev_dollars,
                         status, settled_pnl_dollars,
-                        closing_price, closing_captured_at, filled_at, settled_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?, ?, ?)
+                        closing_price, closing_captured_at,
+                        order_action, parent_order_id, exit_price_dollars, exit_fee_dollars,
+                        post_only, filled_at, settled_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, 'buy', ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         r["kalshi_ticker"],
@@ -1433,14 +1701,110 @@ def close_paper_position(
                         f"{pnl:.2f}",
                         r["closing_price"],
                         r["closing_captured_at"],
+                        parent_val,
+                        f"{exit_price:.2f}",
+                        format_fee_dollars(lot_exit_fee),
+                        post_only_val,
                         r["filled_at"],
                         now,
                         r["created_at"],
                     ),
                 )
-                remaining = Decimal("0.00")
+            remaining = Decimal("0.00")
 
     return total_pnl.quantize(Decimal("0.01"))
+
+
+def close_paper_position(
+    ticker: str,
+    exit_price: Decimal,
+    contracts: int | float | Decimal | None = None,
+    *,
+    exit_fee: Decimal = Decimal("0.00"),
+    side: str | None = None,
+    closed_at: str | None = None,
+) -> Decimal:
+    """Close filled paper BUY contracts FIFO (all or a partial quantity) and return realized PnL."""
+    now = closed_at or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        query = (
+            "SELECT * FROM paper_orders "
+            "WHERE kalshi_ticker = ? AND status = 'filled' "
+            "AND COALESCE(order_action, 'buy') = 'buy'"
+        )
+        params: list[Any] = [ticker]
+        if side is not None:
+            query += " AND UPPER(side) = ?"
+            params.append(side.strip().upper())
+        query += " ORDER BY id ASC"
+        rows = conn.execute(query, params).fetchall()
+        total_filled = sum((_parse_contracts(r["contracts"]) for r in rows), Decimal("0.00"))
+        if total_filled <= Decimal("0.00"):
+            raise ValueError(f"No filled paper position found for {ticker}")
+
+        to_close = total_filled if contracts is None else _parse_contracts(contracts)
+        if to_close <= Decimal("0.00") or to_close > total_filled:
+            raise ValueError(
+                f"Requested close qty {format_contracts(to_close)} exceeds open paper position {format_contracts(total_filled)}"
+            )
+
+        return _close_position_fifo(
+            conn,
+            "paper_orders",
+            rows,
+            exit_price,
+            to_close,
+            exit_fee,
+            now,
+            is_prod=False,
+        )
+
+
+def close_prod_position(
+    ticker: str,
+    exit_price: Decimal,
+    contracts: int | float | Decimal | None = None,
+    *,
+    exit_fee: Decimal = Decimal("0.00"),
+    side: str | None = None,
+    closed_at: str | None = None,
+) -> Decimal | None:
+    """Close tracked prod BUY contracts FIFO when an exit fills, returning realized PnL or None."""
+    now = closed_at or datetime.now(UTC).isoformat()
+    with get_conn() as conn:
+        query = (
+            "SELECT * FROM orders "
+            "WHERE env = 'prod' AND kalshi_ticker = ? "
+            "AND COALESCE(order_action, 'buy') = 'buy' "
+            "AND COALESCE(status, 'open') IN ('filled', 'open')"
+        )
+        params: list[Any] = [ticker]
+        if side is not None:
+            query += " AND UPPER(side) = ?"
+            params.append(side.strip().upper())
+        query += (
+            " ORDER BY CASE WHEN COALESCE(status, 'open') = 'filled' THEN 0 ELSE 1 END, id ASC"
+        )
+        rows = conn.execute(query, params).fetchall()
+        total_avail = sum((_parse_contracts(r["contracts"]) for r in rows), Decimal("0.00"))
+        if total_avail <= Decimal("0.00"):
+            return None
+
+        req_close = total_avail if contracts is None else _parse_contracts(contracts)
+        to_close = min(total_avail, req_close)
+        if to_close <= Decimal("0.00"):
+            return None
+
+        return _close_position_fifo(
+            conn,
+            "orders",
+            rows,
+            exit_price,
+            to_close,
+            exit_fee,
+            now,
+            is_prod=True,
+        )
 
 
 def get_paper_stats() -> dict[str, object]:
@@ -1451,6 +1815,7 @@ def get_paper_stats() -> dict[str, object]:
             SELECT price_dollars, settled_pnl_dollars, closing_price
             FROM paper_orders
             WHERE status IN ('closed', 'settled')
+              AND COALESCE(order_action, 'buy') = 'buy'
             """
         ).fetchall()
 
@@ -1682,17 +2047,23 @@ def record_alert_log(
         )
 
 
-def get_prod_orders(statuses: tuple[str, ...] = ("open", "filled")) -> list[sqlite3.Row]:
+def get_prod_orders(
+    statuses: tuple[str, ...] = ("open", "filled"),
+    *,
+    order_action: str | None = None,
+) -> list[sqlite3.Row]:
     placeholders = ",".join("?" for _ in statuses)
+    query = (
+        f"SELECT * FROM orders "
+        f"WHERE env = 'prod' AND COALESCE(status, 'open') IN ({placeholders})"
+    )
+    params: list[Any] = list(statuses)
+    if order_action is not None:
+        query += " AND COALESCE(order_action, 'buy') = ?"
+        params.append(order_action.strip().lower())
+    query += " ORDER BY id DESC"
     with get_conn() as conn:
-        return conn.execute(
-            f"""
-            SELECT * FROM orders
-            WHERE env = 'prod' AND COALESCE(status, 'open') IN ({placeholders})
-            ORDER BY id DESC
-            """,
-            statuses,
-        ).fetchall()
+        return conn.execute(query, params).fetchall()
 
 
 def settle_prod_order(
@@ -1745,6 +2116,7 @@ def get_orders_needing_closing_line(
                 """
                 SELECT * FROM paper_orders
                 WHERE (status IN ('resting', 'filled') OR (status = 'canceled' AND order_style = 'maker'))
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND closing_captured_at IS NULL
                   AND commence_time IS NOT NULL
                 ORDER BY id ASC
@@ -1755,6 +2127,7 @@ def get_orders_needing_closing_line(
                 """
                 SELECT * FROM orders
                 WHERE env = 'prod'
+                  AND COALESCE(order_action, 'buy') = 'buy'
                   AND (COALESCE(status, 'open') IN ('open', 'filled') OR (COALESCE(status, 'open') = 'canceled' AND order_style = 'maker'))
                   AND closing_captured_at IS NULL
                   AND commence_time IS NOT NULL
@@ -1790,10 +2163,18 @@ def record_closing_line(
 def _load_mode_orders(conn: sqlite3.Connection, mode: str) -> list[sqlite3.Row]:
     if mode == "paper":
         return conn.execute(
-            "SELECT * FROM paper_orders ORDER BY id DESC"
+            """
+            SELECT * FROM paper_orders
+            WHERE COALESCE(order_action, 'buy') = 'buy'
+            ORDER BY id DESC
+            """
         ).fetchall()
     return conn.execute(
-        "SELECT * FROM orders WHERE env = 'prod' ORDER BY id DESC"
+        """
+        SELECT * FROM orders
+        WHERE env = 'prod' AND COALESCE(order_action, 'buy') = 'buy'
+        ORDER BY id DESC
+        """
     ).fetchall()
 
 
@@ -1830,6 +2211,17 @@ def _normalize_trade_row(r: sqlite3.Row, mode: str) -> dict[str, Any]:
     stored_net_edge = r["net_edge_at_bet"] if "net_edge_at_bet" in row_keys else None
     stored_ev = r["expected_ev_dollars"] if "expected_ev_dollars" in row_keys else None
     filled_at = r["filled_at"] if "filled_at" in row_keys else None
+    exit_price_raw = r["exit_price_dollars"] if "exit_price_dollars" in row_keys else None
+    exit_price = (
+        f"{Decimal(str(exit_price_raw)):.2f}" if exit_price_raw else None
+    )
+    exit_fee_raw = r["exit_fee_dollars"] if "exit_fee_dollars" in row_keys else "0.00"
+    exit_fee_dec = Decimal(str(exit_fee_raw or "0.00"))
+    total_fee_dec = fee_dec + exit_fee_dec
+    order_action = str(
+        (r["order_action"] if "order_action" in row_keys else "buy") or "buy"
+    ).strip().lower()
+    post_only = bool(r["post_only"]) if "post_only" in row_keys else False
 
     if stored_net_edge is not None:
         entry_net_edge_pct: float | None = round(float(stored_net_edge) * 100.0, 2)
@@ -1873,6 +2265,11 @@ def _normalize_trade_row(r: sqlite3.Row, mode: str) -> dict[str, Any]:
         "contracts_str": format_contracts(contracts_dec),
         "cost": f"{cost_dec:.2f}",
         "fee": format_fee_dollars(fee_dec),
+        "exit_price": exit_price,
+        "exit_fee": format_fee_dollars(exit_fee_dec),
+        "total_fee": format_fee_dollars(total_fee_dec),
+        "order_action": order_action,
+        "post_only": post_only,
         "fair_prob": round(fair_raw * 100.0, 1),
         "entry_net_edge_pct": entry_net_edge_pct,
         "expected_ev": f"{ev_dec:+.2f}",
@@ -2038,7 +2435,10 @@ def get_performance_analytics(
     )
 
     overall = _summarize_trade_group("Overall", settled)
-    total_fees = sum((Decimal(x["fee"]) for x in settled), Decimal("0.00"))
+    total_fees = sum(
+        (Decimal(x["fee"]) + Decimal(x.get("exit_fee") or "0.00") for x in settled),
+        Decimal("0.00"),
+    )
     clv_all = [x["clv_pct"] for x in settled if x["clv_pct"] is not None]
     pregame_clv_count = sum(
         1 for x in all_items if x["clv_pct"] is not None and x["clv_is_pregame"]

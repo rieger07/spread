@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import websockets
@@ -11,7 +12,8 @@ from spread import db, paper
 from spread import kalshi as kalshi_mod
 from spread.alerts import alert_manager
 from spread.config import settings
-from spread.kalshi import kalshi_client
+from spread.kalshi import _parse_order_price_dollars, kalshi_client
+from spread.strategy import format_contracts, format_fee_dollars
 
 logger = logging.getLogger("spread.stream")
 
@@ -149,7 +151,11 @@ def _watched_tickers() -> list[str]:
 
         if kalshi_mod.TRADING_MODE == "paper":
             order_rows = conn.execute(
-                "SELECT kalshi_ticker FROM paper_orders WHERE status IN ('resting', 'filled')"
+                """
+                SELECT kalshi_ticker FROM paper_orders
+                WHERE status = 'resting'
+                   OR (status = 'filled' AND COALESCE(order_action, 'buy') = 'buy')
+                """
             ).fetchall()
         else:
             order_rows = conn.execute(
@@ -261,6 +267,10 @@ async def _process_ws_payload(
                     final_bid,
                     final_ask,
                 )
+            if kalshi_mod.AUTO_SCALP_ENABLED and kalshi_mod.SCALP_CANCEL_BEFORE_START_MINS > 0:
+                await asyncio.to_thread(
+                    paper.cancel_prestart_resting_exits, kalshi_mod.TRADING_MODE
+                )
         return ticker_sid
 
     if msg_type == "fill" and kalshi_mod.TRADING_MODE == "prod":
@@ -279,6 +289,80 @@ async def _process_ws_payload(
             except (TypeError, ValueError):
                 pass
         if order_id and is_complete:
+            local_row = await asyncio.to_thread(db.get_order_by_kalshi_id, str(order_id))
+            local_keys = set(local_row.keys()) if local_row is not None else set()
+            local_action = (
+                str(
+                    (
+                        local_row["order_action"]
+                        if "order_action" in local_keys
+                        else "buy"
+                    )
+                    or "buy"
+                )
+                .strip()
+                .lower()
+                if local_row is not None
+                else "buy"
+            )
+            if local_row is not None and local_action == "sell":
+                eff_ticker = str(
+                    msg.get("market_ticker")
+                    or msg.get("ticker")
+                    or local_row["kalshi_ticker"]
+                    or ""
+                )
+                outcome_side = str(
+                    local_row["side"] or msg.get("side") or "yes"
+                ).strip().upper()
+                parsed_px = _parse_order_price_dollars(
+                    {**msg, "side": outcome_side.lower()}
+                )
+                exit_price_dec = (
+                    parsed_px
+                    if Decimal("0.01") <= parsed_px <= Decimal("0.99")
+                    else Decimal(str(local_row["price_dollars"]))
+                ).quantize(Decimal("0.01"))
+                qty_raw = (
+                    msg.get("count_fp")
+                    or msg.get("count")
+                    or msg.get("filled_count")
+                    or local_row["contracts"]
+                )
+                qty_dec = Decimal(str(qty_raw)).quantize(Decimal("0.01"))
+                fee_raw = (
+                    msg.get("fee_cost")
+                    or msg.get("maker_fees_dollars")
+                    or msg.get("taker_fees_dollars")
+                    or local_row["fee_dollars"]
+                    or "0.00"
+                )
+                exit_fee_dec = Decimal(str(fee_raw))
+                pnl = await asyncio.to_thread(
+                    db.close_prod_position,
+                    eff_ticker,
+                    exit_price_dec,
+                    contracts=qty_dec,
+                    exit_fee=exit_fee_dec,
+                    side=outcome_side,
+                )
+                await asyncio.to_thread(
+                    db.mark_order_executed,
+                    str(order_id),
+                    pnl_dollars=f"{pnl:.2f}" if pnl is not None else None,
+                    fee_dollars=format_fee_dollars(exit_fee_dec),
+                )
+                await asyncio.to_thread(
+                    alert_manager.notify_fill,
+                    "prod",
+                    str(order_id),
+                    eff_ticker,
+                    f"SELL {outcome_side}",
+                    f"{exit_price_dec:.2f}",
+                    format_contracts(qty_dec),
+                )
+                return ticker_sid
+
             await asyncio.to_thread(db.mark_order_filled, str(order_id))
             fill_ticker = str(msg.get("market_ticker") or msg.get("ticker") or "")
             fill_side = str(msg.get("side") or "yes").upper()
@@ -305,6 +389,11 @@ async def _process_ws_payload(
                 fill_side,
                 str(fill_price),
                 str(fill_qty),
+            )
+            await asyncio.to_thread(
+                kalshi_client.maybe_submit_auto_scalp,
+                "prod",
+                prod_order_id=str(order_id),
             )
 
     return ticker_sid

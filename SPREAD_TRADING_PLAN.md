@@ -124,12 +124,12 @@ Capture bid-ask spread and accelerate small-bankroll turnover **without** taking
    - Split History diagnostics into **Scalped (`closed`)** vs **Held (`settled`)** cohorts: compare realized ROI, annualized/weekly capital turnover, average lockup hours, and realized scalp P&L vs original held `Expected EV`.
 
 ### Phase B Implementation Checklist
-- [ ] Add `compute_scalp_target()` and round-trip fee helper in `src/spread/strategy.py`.
-- [ ] Add `post_only` exit option in `kalshi.py::close_position()` and resting paper sell order handling in `db.py` & `paper.py`.
-- [ ] Add scalp config flags (`SPREAD_AUTO_SCALP_ENABLED=false`, etc.) in `src/spread/config.py` & `.env.example`.
-- [ ] Wire 1-click **"List Maker Exit"** in `positions.html` / `app.py`, plus opt-in fill-triggered auto-scalp & pre-start cancel check in `stream.py` / `paper.py`.
-- [ ] Add Scalped vs Held breakdown metrics in `analytics.py` & `history.html`.
-- [ ] Add comprehensive unit + paper/prod simulation tests and pass `ruff`, `node --check`, `mypy`, and `pytest`.
+- [x] Add `compute_scalp_target()` and round-trip fee helper in `src/spread/strategy.py`.
+- [x] Add `post_only` exit option in `kalshi.py::close_position()` and resting paper sell order handling in `db.py` & `paper.py`.
+- [x] Add scalp config flags (`SPREAD_AUTO_SCALP_ENABLED=false`, etc.) in `src/spread/config.py` & `.env.example`.
+- [x] Wire 1-click **"List Maker Exit"** in `positions.html` / `app.py`, plus opt-in fill-triggered auto-scalp & pre-start cancel check in `stream.py` / `paper.py`.
+- [x] Add Scalped vs Held breakdown metrics in `analytics.py` & `history.html`.
+- [x] Add comprehensive unit + paper/prod simulation tests and pass `ruff`, `node --check`, `mypy`, and `pytest`.
 
 ---
 
