@@ -844,7 +844,11 @@ def group_history_into_strategies(
         t for t in trades if str(t.get("status") or "").lower() != "canceled"
     ]
     if not eligible:
-        return {"by_options_strategy": [], "strategy_journal": []}
+        return {
+            "by_options_strategy": [],
+            "strategy_journal": [],
+            "standalone_trades": list(trades),
+        }
 
     parsed = [
         parse_ticker_structure(
@@ -951,21 +955,35 @@ def group_history_into_strategies(
             elif pnl_dec < Decimal("0.00"):
                 bucket["losses"] += 1
 
+    paired_trade_keys: set[tuple[str, Any]] = set()
     for i, j, info in paired_indices:
         idx1, idx2 = (j, i) if info.get("swapped") else (i, j)
         t1, t2 = eligible[idx1], eligible[idx2]
+        paired_trade_keys.add((str(t1.get("mode") or ""), t1.get("id")))
+        paired_trade_keys.add((str(t2.get("mode") or ""), t2.get("id")))
         stype = str(info["strategy_type"])
         q1 = Decimal(str(t1.get("contracts") or "0"))
         q2 = Decimal(str(t2.get("contracts") or "0"))
         matched_q = min(q1, q2).quantize(Decimal("0.01"))
         cost1 = Decimal(str(t1.get("cost") or "0"))
         cost2 = Decimal(str(t2.get("cost") or "0"))
-        fee1 = Decimal(str(t1.get("fee") or "0"))
-        fee2 = Decimal(str(t2.get("fee") or "0"))
+        fee1 = Decimal(str(t1.get("total_fee") or t1.get("fee") or "0"))
+        fee2 = Decimal(str(t2.get("total_fee") or t2.get("fee") or "0"))
         gross_cost = (cost1 + cost2).quantize(Decimal("0.01"))
         total_fees = (fee1 + fee2).quantize(Decimal("0.0001"))
+        total_outlay = (gross_cost + total_fees).quantize(Decimal("0.01"))
         floor_payout = matched_q
-        net_risk = (gross_cost - floor_payout).quantize(Decimal("0.01"))
+        net_risk = (gross_cost + total_fees - floor_payout).quantize(Decimal("0.01"))
+        net_risk_cents_per_ct = (
+            round(float(net_risk / matched_q) * 100.0, 1)
+            if matched_q > Decimal("0")
+            else 0.0
+        )
+        max_payout = matched_q * (Decimal("1.00") if stype == "box_arb" else Decimal("2.00"))
+        max_profit = (max_payout - gross_cost - total_fees).quantize(Decimal("0.01"))
+        ev1 = Decimal(str(t1.get("expected_ev") or "0"))
+        ev2 = Decimal(str(t2.get("expected_ev") or "0"))
+        comb_ev = (ev1 + ev2).quantize(Decimal("0.01"))
 
         both_settled = _is_settled(t1) and _is_settled(t2)
         p1, p2 = _trade_pnl_dec(t1), _trade_pnl_dec(t2)
@@ -975,7 +993,7 @@ def group_history_into_strategies(
             stype,
             settled=both_settled,
             pnl_dec=comb_pnl,
-            staked_dec=gross_cost,
+            staked_dec=total_outlay,
             net_risk_dec=net_risk,
         )
 
@@ -994,11 +1012,21 @@ def group_history_into_strategies(
                 "mode": str(t1.get("mode") or ""),
                 "matched_qty": _format_qty(matched_q),
                 "gross_cost": f"{gross_cost:.2f}",
+                "total_outlay": f"{total_outlay:.2f}",
+                "floor_payout": f"{floor_payout:.2f}",
                 "net_risk": f"{net_risk:.2f}",
-                "total_fees": f"{total_fees:.2f}",
+                "net_risk_cents_per_ct": net_risk_cents_per_ct,
+                "is_locked_arb": net_risk < Decimal("0.00"),
+                "max_profit": f"{max_profit:+.2f}",
+                "expected_ev": f"{comb_ev:+.2f}",
+                "expected_ev_positive": comb_ev >= Decimal("0.00"),
+                "total_fees": f"{total_fees:.4f}".rstrip("0").rstrip(".") if total_fees != total_fees.quantize(Decimal("0.01")) else f"{total_fees:.2f}",
                 "pnl": f"{comb_pnl:+.2f}" if comb_pnl is not None else None,
                 "pnl_positive": comb_pnl >= Decimal("0.00") if comb_pnl is not None else True,
                 "status_label": status_lbl,
+                "placed_display": str(t1.get("placed_display") or t2.get("placed_display") or ""),
+                "commence_display": str(t1.get("commence_display") or t2.get("commence_display") or ""),
+                "settled_display": str(t1.get("settled_display") or t2.get("settled_display") or ""),
                 "created_at": str(t1.get("created_at") or t2.get("created_at") or ""),
                 "legs": [t1, t2],
             }
@@ -1008,15 +1036,23 @@ def group_history_into_strategies(
         if idx in used:
             continue
         cost = Decimal(str(t.get("cost") or "0")).quantize(Decimal("0.01"))
+        fee = Decimal(str(t.get("total_fee") or t.get("fee") or "0")).quantize(Decimal("0.0001"))
+        staked = (cost + fee).quantize(Decimal("0.01"))
         pnl_dec = _trade_pnl_dec(t)
         settled = _is_settled(t)
         _record_agg(
             "standalone_digital",
             settled=settled,
             pnl_dec=pnl_dec,
-            staked_dec=cost,
-            net_risk_dec=cost,
+            staked_dec=staked,
+            net_risk_dec=staked,
         )
+
+    standalone_trades = [
+        t
+        for t in trades
+        if (str(t.get("mode") or ""), t.get("id")) not in paired_trade_keys
+    ]
 
     order = ["long_pin", "long_condor", "box_arb", "standalone_digital"]
     by_options_strategy: list[dict[str, Any]] = []
@@ -1051,4 +1087,5 @@ def group_history_into_strategies(
     return {
         "by_options_strategy": by_options_strategy,
         "strategy_journal": journal,
+        "standalone_trades": standalone_trades,
     }

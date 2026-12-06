@@ -812,6 +812,7 @@ def _history_context(
         "calibration_svg": calibration_svg,
         "monthly_bars_svg": monthly_bars_svg,
         "trades": trades,
+        "standalone_trades": strategy_history["standalone_trades"],
         "by_options_strategy": strategy_history["by_options_strategy"],
         "strategy_journal": strategy_history["strategy_journal"],
         "filters": {

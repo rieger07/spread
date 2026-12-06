@@ -237,6 +237,7 @@ class Phase9OptionsTests(unittest.TestCase):
             price="0.39",
             contracts=Decimal("5"),
             cost="1.95",
+            fee_dollars="0.0209",
             fair_prob=0.45,
             status="filled",
             sport="NFL",
@@ -254,6 +255,7 @@ class Phase9OptionsTests(unittest.TestCase):
             price="0.62",
             contracts=Decimal("5"),
             cost="3.10",
+            fee_dollars="0.0207",
             fair_prob=0.65,
             status="filled",
             sport="NFL",
@@ -270,11 +272,16 @@ class Phase9OptionsTests(unittest.TestCase):
         trades = db.get_trade_history("paper")
         hist = options.group_history_into_strategies(trades)
         self.assertEqual(len(hist["strategy_journal"]), 1)
+        self.assertEqual(len(hist["standalone_trades"]), 0)
         sj = hist["strategy_journal"][0]
         self.assertEqual(sj["strategy_badge"], "Long Pin / Butterfly")
         self.assertEqual(sj["target_label"], "Chicago wins by exactly 6")
         self.assertEqual(sj["status_label"], "WIN")
         self.assertEqual(sj["pnl"], "+4.95")
+        # Net risk includes fees: $5.05 + $0.0416 - $5.00 = $0.09
+        self.assertEqual(sj["net_risk"], "0.09")
+        self.assertEqual(sj["total_outlay"], "5.09")
+        self.assertEqual(sj["max_profit"], "+4.91")
 
         by_os = {row["strategy_type"]: row for row in hist["by_options_strategy"]}
         self.assertIn("long_pin", by_os)

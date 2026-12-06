@@ -613,55 +613,128 @@
 
     <!-- Multi-Leg Options Strategy Rollups -->
     {% if strategy_journal %}
-    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 space-y-2">
+    <div class="space-y-2.5">
         <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
             Options Strategy Rollups ({{ strategy_journal|length }})
         </div>
-        <div class="space-y-2">
-            {% for sj in strategy_journal %}
-            <div class="bg-zinc-950/60 border border-zinc-800 rounded-lg p-2.5 text-xs font-mono">
-                <div class="flex items-start justify-between gap-2">
-                    <div class="min-w-0">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="text-[10px] uppercase px-1.5 py-0.5 rounded font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if sj.strategy_type == 'box_arb' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if sj.strategy_type == 'long_condor' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
-                                {{ sj.strategy_badge }}
-                            </span>
-                            {% if sj.sport %}
-                            <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ sj.sport }}</span>
-                            {% endif %}
-                            <span class="font-semibold text-zinc-100">{{ sj.target_label }}</span>
-                            <span class="text-zinc-400">{{ sj.matched_qty }}x</span>
-                        </div>
-                        <div class="text-[11px] text-zinc-400 mt-1">
-                            {% if sj.matchup %}{{ sj.matchup }} · {% endif %}
-                            Net Risk ${{ sj.net_risk }} · Locked ${{ sj.gross_cost }} · Fees ${{ sj.total_fees }}
-                        </div>
-                    </div>
-                    <div class="text-right shrink-0">
-                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if sj.status_label == 'WIN' else ('bg-rose-950 text-rose-300 border-rose-800/70' if sj.status_label == 'LOSS' else 'bg-sky-950/70 text-sky-200 border-sky-800') }}">
-                            {{ sj.status_label }}
+        {% for sj in strategy_journal %}
+        <div class="bg-zinc-900 border border-indigo-800/70 rounded-xl p-3 text-xs font-mono">
+            <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if sj.strategy_type == 'box_arb' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if sj.strategy_type == 'long_condor' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                            {{ sj.strategy_badge }}
                         </span>
-                        {% if sj.pnl %}
-                        <div class="text-sm font-bold mt-1 {{ 'text-emerald-400' if sj.pnl_positive else 'text-rose-400' }}">
-                            ${{ sj.pnl }}
-                        </div>
+                        {% if history_mode == 'combined' and sj.mode %}
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-400 border border-zinc-800">{{ sj.mode }}</span>
+                        {% endif %}
+                        {% if sj.sport %}
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ sj.sport }}</span>
+                        {% endif %}
+                        <span class="font-semibold text-sm text-zinc-100">{{ sj.target_label }}</span>
+                        <span class="text-zinc-300 font-semibold">{{ sj.matched_qty }}x</span>
+                    </div>
+                    {% if sj.matchup %}
+                    <div class="text-[11px] text-zinc-400 mt-1">{{ sj.matchup }}</div>
+                    {% endif %}
+                    <div class="flex flex-wrap items-center gap-2 mt-1 text-[10px] text-zinc-500">
+                        {% if sj.placed_display %}
+                        <span>Placed {{ sj.placed_display }}</span>
+                        {% endif %}
+                        {% if sj.commence_display %}
+                        <span>· Game {{ sj.commence_display }}</span>
+                        {% endif %}
+                        {% if sj.settled_display %}
+                        <span>· Settled {{ sj.settled_display }}</span>
                         {% endif %}
                     </div>
                 </div>
+                <div class="text-right shrink-0">
+                    <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if sj.status_label == 'WIN' else ('bg-rose-950 text-rose-300 border-rose-800/70' if sj.status_label == 'LOSS' else 'bg-sky-950/70 text-sky-200 border-sky-800') }}">
+                        {{ sj.status_label }}
+                    </span>
+                    {% if sj.pnl %}
+                    <div class="text-sm font-bold mt-1 {{ 'text-emerald-400' if sj.pnl_positive else 'text-rose-400' }}">
+                        ${{ sj.pnl }}
+                    </div>
+                    {% endif %}
+                </div>
             </div>
-            {% endfor %}
+
+            <div class="grid grid-cols-4 gap-2 mt-2.5 bg-zinc-950/60 rounded-lg p-2.5 text-[11px]">
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Net Risk</span>
+                    {% if sj.is_locked_arb %}
+                    <span class="text-emerald-400 font-semibold">ARB (${{ sj.net_risk }})</span>
+                    {% else %}
+                    <span class="text-zinc-100 font-semibold">${{ sj.net_risk }}</span>
+                    {% endif %}
+                    <span class="text-[10px] text-zinc-400 block">{{ "%.1f"|format(sj.net_risk_cents_per_ct) }}¢/ct incl. fees</span>
+                </div>
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Locked / Floor</span>
+                    <span class="text-zinc-200 font-semibold">${{ sj.total_outlay }}</span>
+                    <span class="text-[10px] text-zinc-400 block">Floor ${{ sj.floor_payout }}</span>
+                </div>
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Max Profit / EV</span>
+                    <span class="text-emerald-400 font-semibold">${{ sj.max_profit }}</span>
+                    <span class="text-[10px] {{ 'text-emerald-400' if sj.expected_ev_positive else 'text-zinc-400' }} block">EV ${{ sj.expected_ev }}</span>
+                </div>
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Fees Paid</span>
+                    <span class="text-zinc-200 font-semibold">${{ sj.total_fees }}</span>
+                    <span class="text-[10px] text-zinc-400 block">Cost ${{ sj.gross_cost }}</span>
+                </div>
+            </div>
+
+            <details class="mt-2.5 border-t border-zinc-800/80 pt-2">
+                <summary class="cursor-pointer text-[11px] font-mono text-indigo-300 hover:text-indigo-200 select-none">
+                    Legs ({{ sj.legs|length }}) — individual fills &amp; CLV
+                </summary>
+                <div class="space-y-1.5 mt-2">
+                    {% for leg in sj.legs %}
+                    <div class="flex flex-wrap items-center justify-between gap-2 bg-zinc-950/60 border border-zinc-800 rounded-lg px-2.5 py-2 text-[11px]">
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800/70' if leg.side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800/70' }}">
+                                BUY {{ leg.side }}
+                            </span>
+                            <span class="font-semibold text-zinc-100">{{ leg.team or leg.ticker }}</span>
+                            <a href="{{ leg.kalshi_url }}" target="_blank" rel="noopener noreferrer"
+                                class="text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                                {{ leg.ticker }} ↗
+                            </a>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2 text-zinc-300 shrink-0">
+                            <span>${{ leg.price }} × {{ leg.contracts_str }} (${{ leg.cost }})</span>
+                            <span class="text-zinc-500">· Fee ${{ leg.total_fee }}</span>
+                            <span class="text-zinc-400 uppercase text-[10px]">{{ leg.status }}</span>
+                            {% if leg.pnl %}
+                            <span class="font-semibold {{ 'text-emerald-400' if leg.pnl_positive else 'text-rose-400' }}">${{ leg.pnl }}</span>
+                            {% endif %}
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </details>
         </div>
+        {% endfor %}
     </div>
     {% endif %}
 
     <!-- Trade Journal -->
-    {% if not trades %}
+    {% if not strategy_journal and not standalone_trades %}
     <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4 text-xs text-zinc-400">
         No trades match current filters.
     </div>
-    {% else %}
+    {% elif standalone_trades %}
     <div class="space-y-2.5">
-        {% for t in trades %}
+        {% if strategy_journal %}
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+            Standalone &amp; Unpaired Trades ({{ standalone_trades|length }})
+        </div>
+        {% endif %}
+        {% for t in standalone_trades %}
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 text-xs font-mono {{ 'opacity-65' if t.status == 'canceled' else '' }}">
             <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
