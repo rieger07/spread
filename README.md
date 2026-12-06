@@ -97,11 +97,89 @@ Ensure `.env` uses `SPREAD_COOKIE_SECURE=true` (and `SPREAD_AUTH_MODE=password` 
 
 ### Docker Compose
 
-Update `reverse_proxy 127.0.0.1:8000` in [deploy/Caddyfile](deploy/Caddyfile) to `reverse_proxy spread:8000` (and set your domain), then run:
+[docker-compose.yml](docker-compose.yml) runs two containers: `spread` (`spread-app`, built from [Dockerfile](Dockerfile) as non-root user `spread` with a single `uvicorn` worker, `/healthz` healthcheck, and a persistent `spread_data` volume at `/data`) and `caddy` (`spread-caddy`, `caddy:2-alpine` handling TLS on ports `80`/`443` with `caddy_data` and `caddy_config` volumes).
 
-```bash
-docker compose up -d --build
-```
+Requires Docker Engine with the Compose v2 plugin (`docker compose`; substitute `docker-compose` if using the legacy standalone binary).
+
+#### Production Setup (Spread + Caddy TLS)
+
+1. **Create `.env` from the template** (must exist before running Compose because [docker-compose.yml](docker-compose.yml) loads it via `env_file`):
+   ```bash
+   cp .env.example .env
+   ```
+2. **Generate auth secrets and edit `.env`** (runs directly in the container, no local Python/`uv` needed):
+   ```bash
+   docker compose build spread
+   docker compose run --rm --no-deps spread python -m spread.security generate-secret
+   docker compose run --rm --no-deps spread python -m spread.security hash-password
+   ```
+   Set the generated values and API keys in `.env`:
+   ```ini
+   SPREAD_SECRET_KEY=<generated-secret>
+   SPREAD_ADMIN_PASSWORD_HASH='scrypt$<salt>$<hash>'
+   SPREAD_COOKIE_SECURE=true
+   THE_ODDS_API_KEY=<your-odds-api-key>
+   ```
+   > **Note:** Wrap `SPREAD_ADMIN_PASSWORD_HASH` in **single quotes** (`'scrypt$...'`) in `.env` so Docker Compose does not interpolate the `$` segments. Leave `SPREAD_HOST`, `SPREAD_PORT`, `SPREAD_DB_PATH`, and `SPREAD_BACKUP_DIR` alone—[docker-compose.yml](docker-compose.yml) overrides them inside the container to bind `0.0.0.0:8000` and store `spread.db` and backups under `/data` (`spread_data`).
+3. **Update [deploy/Caddyfile](deploy/Caddyfile) for your domain and Docker networking:**
+   - Replace `spread.example.com` with your domain (with DNS pointed to this host and ports `80`/`443` reachable for automatic TLS).
+   - Change `reverse_proxy 127.0.0.1:8000` to `reverse_proxy spread:8000`.
+4. **Start the stack and verify health:**
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f spread
+   ```
+   Once `spread-app` reports `(healthy)`, open `https://<your-domain>` and sign in at `/login`.
+
+#### Optional Configurations
+
+- **Prebuilt GHCR Image:** To skip local builds, replace `build: .` in [docker-compose.yml](docker-compose.yml) with `image: ghcr.io/rieger07/spread:latest` (or a pinned release tag such as `ghcr.io/rieger07/spread:1.1.0`), then deploy with:
+  ```bash
+  docker compose pull && docker compose up -d
+  ```
+- **Live Trading (`TRADING_MODE=prod`) with Kalshi API Keys:** Mount your `.pem` private key read-only into the `spread` service (in [docker-compose.yml](docker-compose.yml) or a `docker-compose.override.yml`):
+  ```yaml
+  services:
+    spread:
+      volumes:
+        - ./kalshi_private_key.pem:/run/secrets/kalshi_private_key.pem:ro
+  ```
+  Set `TRADING_MODE=prod`, `KALSHI_API_KEY_ID=<your-uuid-key-id>`, and `KALSHI_PRIVATE_KEY_PATH=/run/secrets/kalshi_private_key.pem` in `.env`. Because the container runs as the non-root `spread` user, ensure the host key file is readable by that UID/GID (check with `docker compose run --rm --no-deps spread id`).
+- **Local HTTP Testing (Without Caddy / TLS):** To run locally on `http://127.0.0.1:8000` without ports `80`/`443` or a domain, set `SPREAD_COOKIE_SECURE=false` in `.env`, add a temporary `docker-compose.override.yml`:
+  ```yaml
+  services:
+    spread:
+      ports:
+        - "127.0.0.1:8000:8000"
+  ```
+  and start only `spread`:
+  ```bash
+  docker compose up -d --build spread
+  ```
+  Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Remove `docker-compose.override.yml` and restore `SPREAD_COOKIE_SECURE=true` before exposing behind Caddy TLS.
+
+#### Common Operations
+
+- **Hot online SQLite backup (and optional copy to host):**
+  ```bash
+  docker compose exec spread python -m spread.backup
+  mkdir -p backups && docker compose cp spread:/data/backups/. ./backups/
+  ```
+- **Reload Caddy after editing [deploy/Caddyfile](deploy/Caddyfile):**
+  ```bash
+  docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+  ```
+- **Update & rebuild:**
+  ```bash
+  git pull && docker compose up -d --build
+  ```
+  *(Or `docker compose pull && docker compose up -d` when using the GHCR image.)*
+- **Stop containers (preserving SQLite data & TLS certs):**
+  ```bash
+  docker compose down
+  ```
+  Do **not** pass `-v` (`docker compose down -v`) unless you intend to delete the `spread_data`, `caddy_data`, and `caddy_config` volumes (including `spread.db` and backups).
 
 ## Hot Online SQLite Backups
 
