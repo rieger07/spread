@@ -11,7 +11,7 @@ import httpx
 from spread import db
 from spread.config import settings
 from spread.quota import quota_manager
-from spread.strategy import kalshi_fee_per_contract
+from spread.strategy import STRATEGIES, kalshi_fee_per_contract
 
 ODDS_API_KEY = settings.odds_api_key
 ODDS_API_BASE = settings.odds_api_base
@@ -21,6 +21,8 @@ ODDS_MARKETS = settings.odds_markets
 KALSHI_PUBLIC_BASE = settings.kalshi_public_api_base
 LOCAL_TZ = ZoneInfo("America/New_York")
 MAX_ORDER_DOLLARS = settings.max_order_dollars
+ALLOW_FRACTIONAL_CONTRACTS = settings.allow_fractional_contracts
+SUBCENT_FEES = settings.subcent_fees
 
 MARKET_TYPE_TO_ODDS: dict[str, str] = {
     "ML": "h2h",
@@ -52,6 +54,16 @@ SPORT_SERIES_MAP: dict[str, dict[str, str]] = {
 }
 
 SHARP_BOOKS = {"pinnacle", "circa", "lowvig", "betonlineag"}
+
+
+def _format_book_source(tier: str, book_keys: list[str]) -> str:
+    """Format a tier label plus exact contributing sportsbook keys."""
+    unique = sorted({str(k).strip().lower() for k in book_keys if str(k).strip()})
+    if not unique:
+        return tier
+    if len(unique) <= 3:
+        return f"{tier} ({', '.join(unique)})"
+    return f"{tier} ({len(unique)}: {', '.join(unique[:3])}, +{len(unique) - 3})"
 
 MULTI_WORD_MASCOTS = {
     "trail blazers",
@@ -244,6 +256,8 @@ class EdgeOpportunity:
     volume: float
     market_type: str = "ML"
     side: str = "YES"
+    fractional_enabled: bool = False
+    maker_net_edge: float | None = None
 
 
 @dataclass
@@ -433,6 +447,26 @@ def kalshi_taker_fee(price: float) -> float:
     )
 
 
+def kalshi_maker_quote(
+    ask: float, *, fractional_enabled: bool = False
+) -> tuple[float, float]:
+    """Return Maker (-1c) post-only price and effective per-contract fee."""
+    maker_strat = STRATEGIES["maker_1c_2pct"]
+    maker_price = max(0.01, round(ask - float(maker_strat.maker_price_offset), 2))
+    use_subcent = (
+        bool(SUBCENT_FEES)
+        and bool(ALLOW_FRACTIONAL_CONTRACTS)
+        and bool(fractional_enabled)
+    )
+    maker_fee = kalshi_fee_per_contract(
+        maker_price,
+        reference_stake=MAX_ORDER_DOLLARS,
+        coeff=maker_strat.maker_fee_rate,
+        subcent=use_subcent,
+    )
+    return maker_price, maker_fee
+
+
 def _is_half_point(val: float) -> bool:
     return abs((abs(val) % 1.0) - 0.5) < 1e-6
 
@@ -480,16 +514,19 @@ def fetch_sportsbook_fair_probs(
 
         h2h_sharp: list[tuple[float, float]] = []
         h2h_all: list[tuple[float, float]] = []
+        h2h_sharp_books: list[str] = []
+        h2h_all_books: list[str] = []
 
-        spread_buckets: dict[tuple[str, float], dict[str, list[float]]] = defaultdict(
-            lambda: {"sharp": [], "all": []}
+        spread_buckets: dict[tuple[str, float], dict[str, Any]] = defaultdict(
+            lambda: {"sharp": [], "all": [], "sharp_books": [], "all_books": []}
         )
-        total_buckets: dict[tuple[str, float], dict[str, list[float]]] = defaultdict(
-            lambda: {"sharp": [], "all": []}
+        total_buckets: dict[tuple[str, float], dict[str, Any]] = defaultdict(
+            lambda: {"sharp": [], "all": [], "sharp_books": [], "all_books": []}
         )
 
         for book in event.get("bookmakers", []):
-            is_sharp = book["key"] in SHARP_BOOKS
+            book_key = str(book.get("key") or "").strip().lower()
+            is_sharp = book_key in SHARP_BOOKS
             markets_by_key = {m["key"]: m for m in book.get("markets", [])}
 
             h2h = markets_by_key.get("h2h")
@@ -498,8 +535,12 @@ def fetch_sportsbook_fair_probs(
                 if home in prices and away in prices:
                     p_home, p_away = devig_two_way(prices[home], prices[away])
                     h2h_all.append((p_home, p_away))
+                    if book_key:
+                        h2h_all_books.append(book_key)
                     if is_sharp:
                         h2h_sharp.append((p_home, p_away))
+                        if book_key:
+                            h2h_sharp_books.append(book_key)
 
             spreads = markets_by_key.get("spreads")
             if spreads and len(spreads.get("outcomes", [])) == 2:
@@ -512,9 +553,15 @@ def fetch_sportsbook_fair_probs(
                         p_h, p_a = devig_two_way(h_out["price"], a_out["price"])
                         spread_buckets[(home, h_pt)]["all"].append(p_h)
                         spread_buckets[(away, a_pt)]["all"].append(p_a)
+                        if book_key:
+                            spread_buckets[(home, h_pt)]["all_books"].append(book_key)
+                            spread_buckets[(away, a_pt)]["all_books"].append(book_key)
                         if is_sharp:
                             spread_buckets[(home, h_pt)]["sharp"].append(p_h)
                             spread_buckets[(away, a_pt)]["sharp"].append(p_a)
+                            if book_key:
+                                spread_buckets[(home, h_pt)]["sharp_books"].append(book_key)
+                                spread_buckets[(away, a_pt)]["sharp_books"].append(book_key)
 
             totals = markets_by_key.get("totals")
             if totals and len(totals.get("outcomes", [])) == 2:
@@ -527,9 +574,15 @@ def fetch_sportsbook_fair_probs(
                         p_ov, p_un = devig_two_way(ov["price"], un["price"])
                         total_buckets[("Over", ov_pt)]["all"].append(p_ov)
                         total_buckets[("Under", un_pt)]["all"].append(p_un)
+                        if book_key:
+                            total_buckets[("Over", ov_pt)]["all_books"].append(book_key)
+                            total_buckets[("Under", un_pt)]["all_books"].append(book_key)
                         if is_sharp:
                             total_buckets[("Over", ov_pt)]["sharp"].append(p_ov)
                             total_buckets[("Under", un_pt)]["sharp"].append(p_un)
+                            if book_key:
+                                total_buckets[("Over", ov_pt)]["sharp_books"].append(book_key)
+                                total_buckets[("Under", un_pt)]["sharp_books"].append(book_key)
 
         if not h2h_all and not spread_buckets and not total_buckets:
             continue
@@ -537,11 +590,11 @@ def fetch_sportsbook_fair_probs(
         if h2h_sharp:
             avg_home = sum(p[0] for p in h2h_sharp) / len(h2h_sharp)
             avg_away = sum(p[1] for p in h2h_sharp) / len(h2h_sharp)
-            source = f"sharp ({len(h2h_sharp)} books)"
+            source = _format_book_source("sharp", h2h_sharp_books)
         elif h2h_all:
             avg_home = sum(p[0] for p in h2h_all) / len(h2h_all)
             avg_away = sum(p[1] for p in h2h_all) / len(h2h_all)
-            source = f"consensus ({len(h2h_all)} books)"
+            source = _format_book_source("consensus", h2h_all_books)
         else:
             avg_home = avg_away = 0.0
             source = "sharp"
@@ -551,12 +604,12 @@ def fetch_sportsbook_fair_probs(
             if b["sharp"]:
                 fair_spreads[key] = (
                     sum(b["sharp"]) / len(b["sharp"]),
-                    f"sharp ({len(b['sharp'])} books)",
+                    _format_book_source("sharp", b["sharp_books"]),
                 )
             elif b["all"]:
                 fair_spreads[key] = (
                     sum(b["all"]) / len(b["all"]),
-                    f"consensus ({len(b['all'])} books)",
+                    _format_book_source("consensus", b["all_books"]),
                 )
 
         fair_totals: dict[tuple[str, float], tuple[float, str]] = {}
@@ -564,12 +617,12 @@ def fetch_sportsbook_fair_probs(
             if b["sharp"]:
                 fair_totals[key] = (
                     sum(b["sharp"]) / len(b["sharp"]),
-                    f"sharp ({len(b['sharp'])} books)",
+                    _format_book_source("sharp", b["sharp_books"]),
                 )
             elif b["all"]:
                 fair_totals[key] = (
                     sum(b["all"]) / len(b["all"]),
-                    f"consensus ({len(b['all'])} books)",
+                    _format_book_source("consensus", b["all_books"]),
                 )
 
         games.append(
@@ -731,9 +784,11 @@ def _append_two_sided_opps(
     min_edge: float,
     min_price: float,
     max_price: float,
+    edge_basis: str = "maker",
 ) -> None:
     quotes = _extract_quotes(market)
     vol = float(market.get("volume_fp") or market.get("volume") or 0)
+    is_frac = bool(market.get("fractional_trading_enabled", False))
     sides = (
         ("YES", fair_yes, quotes["yes_ask"], yes_label),
         ("NO", 1.0 - fair_yes, quotes["no_ask"], no_label),
@@ -741,9 +796,12 @@ def _append_two_sided_opps(
     for side, side_fair, ask, label in sides:
         if ask is None or not (min_price <= ask <= max_price):
             continue
-        fee = kalshi_taker_fee(ask)
-        net_edge = side_fair - ask - fee
-        if net_edge >= min_edge:
+        taker_fee = kalshi_taker_fee(ask)
+        taker_edge = side_fair - ask - taker_fee
+        maker_price, maker_fee = kalshi_maker_quote(ask, fractional_enabled=is_frac)
+        maker_edge = side_fair - maker_price - maker_fee
+        compare_edge = taker_edge if edge_basis == "taker" else maker_edge
+        if compare_edge >= min_edge:
             opportunities.append(
                 EdgeOpportunity(
                     sport=sport_label,
@@ -753,12 +811,14 @@ def _append_two_sided_opps(
                     kalshi_ticker=market["ticker"],
                     kalshi_ask=ask,
                     fair_prob=side_fair,
-                    est_fee=fee,
-                    net_edge=net_edge,
+                    est_fee=taker_fee,
+                    net_edge=taker_edge,
                     book_source=book_source,
                     volume=vol,
                     market_type=market_type,
                     side=side,
+                    fractional_enabled=is_frac,
+                    maker_net_edge=maker_edge,
                 )
             )
 
@@ -777,11 +837,12 @@ def _has_quotable_market(
 def scan_edges_with_report(
     sports: list[str] | None = None,
     market_types: list[str] | None = None,
-    min_edge: float = 0.03,
+    min_edge: float = 0.02,
     min_price: float = 0.25,
     max_price: float = 0.75,
     force: bool = False,
     respect_quota: bool = True,
+    edge_basis: str = "maker",
 ) -> ScanReport:
     target_sports = sports or ["basketball_nba", "americanfootball_nfl"]
     raw_mtypes = market_types or ["ML", "SPREAD", "TOTAL"]
@@ -873,6 +934,7 @@ def scan_edges_with_report(
                             min_edge=min_edge,
                             min_price=min_price,
                             max_price=max_price,
+                            edge_basis=edge_basis,
                         )
 
                 # 2. Point Spreads (SPREAD)
@@ -918,6 +980,7 @@ def scan_edges_with_report(
                             min_edge=min_edge,
                             min_price=min_price,
                             max_price=max_price,
+                            edge_basis=edge_basis,
                         )
 
                 # 3. Game Totals (TOTAL)
@@ -947,20 +1010,30 @@ def scan_edges_with_report(
                         min_edge=min_edge,
                         min_price=min_price,
                         max_price=max_price,
+                        edge_basis=edge_basis,
                     )
 
-    report.opportunities.sort(key=lambda x: x.net_edge, reverse=True)
+    if edge_basis == "taker":
+        report.opportunities.sort(key=lambda x: x.net_edge, reverse=True)
+    else:
+        report.opportunities.sort(
+            key=lambda x: (
+                x.maker_net_edge if x.maker_net_edge is not None else x.net_edge
+            ),
+            reverse=True,
+        )
     return report
 
 
 def scan_edges(
     sports: list[str] | None = None,
-    min_edge: float = 0.03,
+    min_edge: float = 0.02,
     min_price: float = 0.25,
     max_price: float = 0.75,
     market_types: list[str] | None = None,
     force: bool = False,
     respect_quota: bool = False,
+    edge_basis: str = "maker",
 ) -> list[EdgeOpportunity]:
     return scan_edges_with_report(
         sports=sports,
@@ -970,4 +1043,5 @@ def scan_edges(
         max_price=max_price,
         force=force,
         respect_quota=respect_quota,
+        edge_basis=edge_basis,
     ).opportunities

@@ -40,16 +40,41 @@ STRATEGIES: dict[str, StrategyConfig] = {
 }
 
 
+def format_contracts(qty: int | float | Decimal | str) -> str:
+    """Format contract quantities cleanly without trailing .00 (e.g. '1', '0.78', '1.5')."""
+    dec = Decimal(str(qty or 0)).quantize(Decimal("0.01"))
+    if dec == Decimal("0.00"):
+        return "0"
+    return f"{dec:f}".rstrip("0").rstrip(".") or "0"
+
+
+def format_fee_dollars(fee: Decimal) -> str:
+    """Format fee dollars keeping 2 decimals unless sub-cent ($0.0001) precision exists."""
+    q4 = Decimal(str(fee or "0.00")).quantize(Decimal("0.0001"))
+    q2 = q4.quantize(Decimal("0.01"))
+    if q4 == q2:
+        return f"{q2:.2f}"
+    return f"{q4:.4f}".rstrip("0")
+
+
 def exact_kalshi_fee_dollars(
-    price: Decimal, contracts: int, coeff: float = 0.07
+    price: Decimal,
+    contracts: int | float | Decimal,
+    coeff: float = 0.07,
+    *,
+    subcent: bool = False,
 ) -> Decimal:
-    """Compute Kalshi fee rounded up to the nearest cent per order."""
-    if contracts <= 0 or coeff <= 0:
+    """Compute Kalshi fee rounded up to the nearest cent or sub-cent ($0.0001)."""
+    qty = Decimal(str(contracts))
+    if qty <= Decimal("0") or coeff <= 0:
         return Decimal("0.00")
-    raw_cents = coeff * contracts * float(price) * (1.0 - float(price)) * 100.0
-    if raw_cents <= 0.0:
+    raw_dollars = float(coeff) * float(qty) * float(price) * (1.0 - float(price))
+    if raw_dollars <= 0.0:
         return Decimal("0.00")
-    cents = math.ceil(raw_cents - 1e-12)
+    if subcent:
+        units = math.ceil(raw_dollars * 10000.0 - 1e-12)
+        return (Decimal(units) / Decimal(10000)).quantize(Decimal("0.0001"))
+    cents = math.ceil(raw_dollars * 100.0 - 1e-12)
     return (Decimal(cents) / Decimal(100)).quantize(Decimal("0.01"))
 
 
@@ -57,11 +82,15 @@ def kalshi_fee_per_contract(
     price: float,
     reference_stake: Decimal = Decimal("5.00"),
     coeff: float = 0.07,
+    *,
+    subcent: bool = False,
 ) -> float:
-    """Return effective per-contract Kalshi fee at a reference stake size."""
+    """Return effective per-contract Kalshi fee at a reference stake size or sub-cent rate."""
     price_dec = Decimal(f"{price:.2f}")
-    if price_dec <= Decimal("0.00") or price_dec >= Decimal("1.00"):
+    if price_dec <= Decimal("0.00") or price_dec >= Decimal("1.00") or coeff <= 0:
         return 0.0
+    if subcent:
+        return float(coeff) * float(price_dec) * (1.0 - float(price_dec))
     contracts = max(
         1, int((reference_stake / price_dec).to_integral_value(rounding=ROUND_DOWN))
     )
@@ -79,12 +108,15 @@ def compute_kelly_sizing(
     max_order: Decimal = Decimal("5.00"),
     remaining_daily: Decimal | None = None,
     deployable_cash: Decimal | None = None,
+    allow_fractional: bool = False,
+    subcent_fees: bool = False,
 ) -> dict[str, Any]:
-    """Compute fee-adjusted fractional Kelly stake & whole contracts for a binary contract."""
-    zero = {
+    """Compute fee-adjusted fractional Kelly stake & contracts for a binary contract."""
+    zero: dict[str, Any] = {
         "stake_dollars": Decimal("0.00"),
         "raw_stake_dollars": Decimal("0.00"),
         "contracts": 0,
+        "contracts_str": "0",
         "fee_dollars": Decimal("0.00"),
         "expected_ev_dollars": Decimal("0.00"),
         "kelly_pct": 0.0,
@@ -106,7 +138,10 @@ def compute_kelly_sizing(
             str(
                 round(
                     kalshi_fee_per_contract(
-                        float(price_dec), reference_stake=max_order, coeff=fee_coeff
+                        float(price_dec),
+                        reference_stake=max_order,
+                        coeff=fee_coeff,
+                        subcent=subcent_fees,
                     ),
                     6,
                 )
@@ -140,8 +175,21 @@ def compute_kelly_sizing(
         target_stake = binding_cap
         capped_by = binding_name
 
-    contracts = int((target_stake / price_dec).to_integral_value(rounding=ROUND_DOWN))
-    if contracts < 1:
+    if allow_fractional:
+        contracts_dec = (target_stake / price_dec).quantize(
+            Decimal("0.01"), rounding=ROUND_DOWN
+        )
+        stake_check = (contracts_dec * price_dec).quantize(
+            Decimal("0.01"), rounding=ROUND_DOWN
+        )
+        below_min = contracts_dec < Decimal("0.01") or stake_check < Decimal("0.01")
+    else:
+        contracts_dec = (target_stake / price_dec).to_integral_value(
+            rounding=ROUND_DOWN
+        )
+        below_min = contracts_dec < Decimal("1")
+
+    if below_min:
         return {
             **zero,
             "raw_stake_dollars": raw_stake,
@@ -150,9 +198,11 @@ def compute_kelly_sizing(
             "capped_by": capped_by or "below_min_contract",
         }
 
-    stake_dollars = (Decimal(contracts) * price_dec).quantize(Decimal("0.01"))
-    fee_dollars = exact_kalshi_fee_dollars(price_dec, contracts, coeff=fee_coeff)
-    raw_ev = Decimal(contracts) * (fair_dec - price_dec) - fee_dollars
+    stake_dollars = (contracts_dec * price_dec).quantize(Decimal("0.01"))
+    fee_dollars = exact_kalshi_fee_dollars(
+        price_dec, contracts_dec, coeff=fee_coeff, subcent=subcent_fees
+    )
+    raw_ev = contracts_dec * (fair_dec - price_dec) - fee_dollars
     if raw_ev <= Decimal("0"):
         return {
             **zero,
@@ -162,11 +212,17 @@ def compute_kelly_sizing(
             "capped_by": "fee_exceeds_edge",
         }
     expected_ev_dollars = raw_ev.quantize(Decimal("0.01"))
+    contracts_val: int | float = (
+        int(contracts_dec)
+        if contracts_dec == contracts_dec.to_integral_value()
+        else float(contracts_dec)
+    )
 
     return {
         "stake_dollars": stake_dollars,
         "raw_stake_dollars": raw_stake,
-        "contracts": contracts,
+        "contracts": contracts_val,
+        "contracts_str": format_contracts(contracts_dec),
         "fee_dollars": fee_dollars,
         "expected_ev_dollars": expected_ev_dollars,
         "kelly_pct": round(float(frac_kelly) * 100.0, 2),
@@ -175,11 +231,13 @@ def compute_kelly_sizing(
     }
 
 
-def format_kelly_label(sizing: dict[str, Any], price: Decimal) -> str:
+def format_kelly_label(
+    sizing: dict[str, Any], price: Decimal, *, allow_fractional: bool = False
+) -> str:
     """Format Kelly stake or explicit Pass reason for lead cards."""
-    contracts = int(sizing.get("contracts") or 0)
+    contracts_dec = Decimal(str(sizing.get("contracts") or 0))
     stake = Decimal(str(sizing.get("stake_dollars") or "0.00"))
-    if contracts >= 1 and stake > Decimal("0.00"):
+    if contracts_dec > Decimal("0") and stake > Decimal("0.00"):
         return f"${stake:.2f}"
 
     reason = str(sizing.get("capped_by") or "")
@@ -195,6 +253,8 @@ def format_kelly_label(sizing: dict[str, Any], price: Decimal) -> str:
         return "Pass (max order)"
     if reason == "below_min_contract":
         raw_stake = Decimal(str(sizing.get("raw_stake_dollars") or "0.00"))
+        if allow_fractional:
+            return f"Pass (${raw_stake:.2f} < 1¢)"
         price_cents = int(
             (
                 Decimal(str(price)).quantize(Decimal("0.01")) * Decimal(100)

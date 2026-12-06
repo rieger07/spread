@@ -1,0 +1,5 @@
+<span id="pairs-count-badge"
+    {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    class="text-[11px] font-mono text-zinc-400">
+    Showing {{ pairs_shown_count or 0 }} of {{ pairs_total_count or 0 }}
+</span>

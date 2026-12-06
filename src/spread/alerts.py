@@ -242,7 +242,13 @@ class AlertManager:
             return 0
         sent = 0
         for opp in opportunities:
-            edge_val = float(getattr(opp, "net_edge", 0.0))
+            maker_edge_raw = getattr(opp, "maker_net_edge", None)
+            has_maker = maker_edge_raw is not None
+            edge_val = (
+                float(maker_edge_raw)
+                if maker_edge_raw is not None
+                else float(getattr(opp, "net_edge", 0.0))
+            )
             if edge_val < float(ALERT_MIN_EDGE):
                 continue
             ticker = str(getattr(opp, "kalshi_ticker", ""))
@@ -254,26 +260,37 @@ class AlertManager:
             team = str(getattr(opp, "team", ""))
             matchup = str(getattr(opp, "matchup", ""))
             title = f"[{sport} {mtype}] {edge_val * 100:+.1f}% {side}: {team}"
-            body = (
-                f"{matchup}\n"
-                f"BUY {side} {ticker} @ {ask * 100:.0f}c (Fair {fair * 100:.1f}%, "
-                f"Net {edge_val * 100:+.1f}%)"
-            )
+            meta: dict[str, Any] = {
+                "ticker": ticker,
+                "side": side,
+                "sport": sport,
+                "market_type": mtype,
+                "net_edge": float(getattr(opp, "net_edge", edge_val)),
+                "kalshi_ask": ask,
+                "fair_prob": fair,
+            }
+            if has_maker:
+                maker_price = max(0.01, round(ask - 0.01, 2))
+                body = (
+                    f"{matchup}\n"
+                    f"BUY {side} {ticker} Maker @ {maker_price * 100:.0f}c "
+                    f"(Ask {ask * 100:.0f}c, Fair {fair * 100:.1f}%, Maker Net {edge_val * 100:+.1f}%)"
+                )
+                meta["maker_net_edge"] = edge_val
+                meta["maker_price"] = maker_price
+            else:
+                body = (
+                    f"{matchup}\n"
+                    f"BUY {side} {ticker} @ {ask * 100:.0f}c (Fair {fair * 100:.1f}%, "
+                    f"Net {edge_val * 100:+.1f}%)"
+                )
             res = self.send(
                 "edge",
                 title,
                 body,
                 dedup_key=f"edge:{ticker}:{side}",
                 edge=edge_val,
-                metadata={
-                    "ticker": ticker,
-                    "side": side,
-                    "sport": sport,
-                    "market_type": mtype,
-                    "net_edge": edge_val,
-                    "kalshi_ask": ask,
-                    "fair_prob": fair,
-                },
+                metadata=meta,
                 http_client=http_client,
             )
             if res.get("sent"):

@@ -71,8 +71,8 @@
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
-                    <label class="text-zinc-400" title="Set to -10 to load full slate for testing">Min %</label>
-                    <input type="number" name="min_edge_pct" step="0.5" value="2.5"
+                    <label class="text-zinc-400" title="Minimum Maker (-1¢) net edge after fees. Set to -10 to load full slate for testing.">Maker Min %</label>
+                    <input type="number" name="min_edge_pct" step="0.5" value="2.0"
                         class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 font-mono" />
                     <label class="inline-flex items-center gap-1 text-zinc-400 cursor-pointer font-mono text-[11px]"
                         title="Bypass sport cooldown window">
@@ -335,6 +335,7 @@
             const kellyStr = isMaker ? card.dataset.makerKelly : card.dataset.takerKelly;
             const kellyLabel = isMaker ? card.dataset.makerKellyLabel : card.dataset.takerKellyLabel;
             const evStr = isMaker ? card.dataset.makerEv : card.dataset.takerEv;
+            const contractsStr = isMaker ? card.dataset.makerContracts : card.dataset.takerContracts;
             const kellyEl = card.querySelector("[data-kelly-val]");
             const evEl = card.querySelector("[data-ev-val]");
             if (kellyEl) {
@@ -345,7 +346,9 @@
                 }
             }
             if (evEl) {
-                evEl.textContent = evStr ? `EV $${evStr}` : (card.dataset.bookSource || "");
+                evEl.textContent = evStr
+                    ? (contractsStr ? `EV $${evStr} · ${contractsStr}x` : `EV $${evStr}`)
+                    : (card.dataset.bookSource || "");
             }
             const stakeInput = card.querySelector("input[name='stake']");
             if (
@@ -441,13 +444,28 @@
             const priceInput = form.querySelector("input[name='price']");
             const qtyInput = form.querySelector("input[name='contracts']");
 
-            if (stakeInput && stratSelect && card) {
+            if (form.dataset.pairLeg && qtyInput) {
+                const isMaker = stratSelect && stratSelect.options[stratSelect.selectedIndex]?.dataset.isMaker === "true";
+                const estPrice = parseFloat((isMaker ? form.dataset.makerPrice : form.dataset.ask) || "0");
+                const qty = parseFloat(qtyInput.value || "0");
+                const estCost = (qty * estPrice).toFixed(2);
+                const stratLabel = stratSelect ? stratSelect.options[stratSelect.selectedIndex].text : "Maker";
+                summaryEl.textContent = `PAIR LEG ${form.dataset.pairLeg}: BUY ${qtyInput.value}x ${side} on ${ticker} @ ~$${estPrice.toFixed(2)} (est. $${estCost} via ${stratLabel})`;
+            } else if (stakeInput && stratSelect && card) {
                 const isMaker = stratSelect.options[stratSelect.selectedIndex]?.dataset.isMaker === "true";
                 const estPrice = parseFloat(isMaker ? card.dataset.makerPrice : card.dataset.ask);
                 const stake = parseFloat(stakeInput.value || "0");
-                const estContracts = estPrice > 0 ? Math.floor(stake / estPrice) : 0;
+                const isFractional = card.dataset.fractional === "true";
+                const estContracts = estPrice > 0
+                    ? (isFractional
+                        ? Math.floor((stake / estPrice) * 100 + 1e-9) / 100
+                        : Math.floor(stake / estPrice + 1e-9))
+                    : 0;
+                const contractsText = isFractional
+                    ? estContracts.toFixed(2).replace(/\.?0+$/, "")
+                    : String(estContracts);
                 const estCost = (estContracts * estPrice).toFixed(2);
-                summaryEl.textContent = `BUY ${estContracts}x ${side} on ${ticker} @ ~$${estPrice.toFixed(2)} (est. $${estCost} via ${stratSelect.options[stratSelect.selectedIndex].text})`;
+                summaryEl.textContent = `BUY ${contractsText}x ${side} on ${ticker} @ ~$${estPrice.toFixed(2)} (est. $${estCost} via ${stratSelect.options[stratSelect.selectedIndex].text})`;
             } else if (priceInput && qtyInput) {
                 summaryEl.textContent = `SELL ${qtyInput.value}x ${side} on ${ticker} @ $${parseFloat(priceInput.value).toFixed(2)}`;
             } else {
@@ -558,6 +576,9 @@
                     card.dataset.takerKellyLabel = live.taker_kelly_label ?? "";
                     card.dataset.makerEv = live.maker_ev ?? "";
                     card.dataset.takerEv = live.taker_ev ?? "";
+                    card.dataset.makerContracts = live.maker_contracts ?? "";
+                    card.dataset.takerContracts = live.taker_contracts ?? "";
+                    card.dataset.fractional = live.fractional ? "true" : "false";
                     card.dataset.bookSource = live.book_source ?? "";
                     const relEl = card.querySelector("[data-rel-val]");
                     if (relEl && live.event_rel && relEl.textContent !== live.event_rel) {
@@ -758,6 +779,111 @@
             url.searchParams.set("edge_view", nextView);
             window.history.replaceState({}, "", url);
             refreshEdgesList(getCurrentSort(), nextView);
+        }
+
+        function getPairFilterParams() {
+            const btn = document.getElementById("toggle-pairs-dismissed-btn");
+            const filterInput = document.getElementById("pair-filter-input");
+            const maxHoursEl = document.getElementById("pair-max-hours-select");
+            const sportEl = document.getElementById("pair-sport-select");
+            const sortEl = document.getElementById("pair-sort-select");
+            return {
+                pair_view: (btn && btn.dataset.pairView) || "open",
+                pair_filter: (filterInput && filterInput.value) || "all",
+                pair_max_hours: (maxHoursEl && maxHoursEl.value) || "",
+                pair_sport: (sportEl && sportEl.value) || "",
+                pair_sort: (sortEl && sortEl.value) || "ev",
+            };
+        }
+
+        function refreshPairsList() {
+            const params = getPairFilterParams();
+            const url = new URL(window.location);
+            url.searchParams.set("lead_mode", "pairs");
+            url.searchParams.set("pair_view", params.pair_view);
+            url.searchParams.set("pair_filter", params.pair_filter);
+            if (params.pair_max_hours) {
+                url.searchParams.set("pair_max_hours", params.pair_max_hours);
+            } else {
+                url.searchParams.delete("pair_max_hours");
+            }
+            if (params.pair_sport) {
+                url.searchParams.set("pair_sport", params.pair_sport);
+            } else {
+                url.searchParams.delete("pair_sport");
+            }
+            url.searchParams.set("pair_sort", params.pair_sort);
+            window.history.replaceState({}, "", url);
+
+            const target = document.getElementById("pair-list");
+            if (!target || typeof htmx === "undefined") return;
+            const qs = new URLSearchParams(params).toString();
+            htmx.ajax("GET", `/pairs?${qs}`, {
+                target: "#pair-list",
+                swap: "innerHTML",
+            });
+        }
+
+        function selectPairFilter(filterKey) {
+            const filterInput = document.getElementById("pair-filter-input");
+            if (filterInput) filterInput.value = filterKey;
+            document.querySelectorAll("[data-pair-filter-btn]").forEach((btn) => {
+                if (btn.dataset.pairFilterBtn === filterKey) {
+                    btn.className = "px-2 py-1 rounded-md border transition bg-indigo-600 text-white border-indigo-500";
+                } else {
+                    btn.className = "px-2 py-1 rounded-md border transition bg-zinc-950 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700";
+                }
+            });
+            refreshPairsList();
+        }
+
+        function resetPairFilters() {
+            const maxHoursEl = document.getElementById("pair-max-hours-select");
+            const sportEl = document.getElementById("pair-sport-select");
+            const sortEl = document.getElementById("pair-sort-select");
+            if (maxHoursEl) maxHoursEl.value = "";
+            if (sportEl) sportEl.value = "";
+            if (sortEl) sortEl.value = "ev";
+            selectPairFilter("all");
+        }
+
+        function togglePairsDismissedView(btn) {
+            const nextView = btn.dataset.pairView === "dismissed" ? "open" : "dismissed";
+            const count = btn.dataset.dismissedCount || "0";
+            btn.dataset.pairView = nextView;
+            if (nextView === "dismissed") {
+                btn.textContent = "Back to Open";
+                btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-amber-950/70 text-amber-300 border-amber-700/80";
+            } else {
+                btn.textContent = `View Dismissed (${count})`;
+                btn.className = "text-[11px] font-mono px-2 py-0.5 rounded border transition bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200";
+            }
+            refreshPairsList();
+        }
+
+        function syncPairMatchedQty(input) {
+            if (!input) return;
+            input.dataset.userEditedQty = "true";
+            const card = input.closest("[id^='pair-card-']");
+            if (!card) return;
+            const myLeg = input.dataset.pairQtyLeg;
+            const otherLeg = myLeg === "1" ? "2" : "1";
+            const otherInput = card.querySelector(`input[data-pair-qty-leg='${otherLeg}']`);
+            if (otherInput && otherInput.dataset.userEditedQty !== "true") {
+                otherInput.value = input.value;
+            }
+        }
+
+        function updatePairLegButton(selectEl) {
+            if (!selectEl) return;
+            const form = selectEl.closest("form");
+            if (!form) return;
+            const btn = form.querySelector("[data-pair-submit]");
+            if (!btn) return;
+            const opt = selectEl.options[selectEl.selectedIndex];
+            const isMaker = opt && opt.dataset.isMaker === "true";
+            const legNum = btn.dataset.pairSubmit || "1";
+            btn.textContent = isMaker ? `Place Maker Leg ${legNum}` : `Place Taker Leg ${legNum}`;
         }
 
         let _preSwapEdgeSnapshot = null;

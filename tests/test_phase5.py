@@ -14,8 +14,8 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from spread import alerts, analytics, config, db, kalshi, paper, security, strategy
-from spread.app import _sizing_context, app
+from spread import alerts, analytics, config, db, kalshi, paper, scanner, security, strategy
+from spread.app import _format_edges, _sizing_context, app
 
 
 class Phase5Tests(unittest.TestCase):
@@ -628,8 +628,13 @@ class Phase5Tests(unittest.TestCase):
                 hist_resp = client.get("/views/history")
                 self.assertEqual(hist_resp.status_code, 200)
                 self.assertIn("Cumulative Realized", hist_resp.text)
+                self.assertIn("Model Calibration", hist_resp.text)
+                self.assertIn("By Lead Source", hist_resp.text)
+                self.assertIn("Boston Celtics", hist_resp.text)
+                self.assertIn("pinnacle", hist_resp.text)
                 self.assertIn("<svg", hist_resp.text)
                 self.assertIn("KX-HTTP-EDGE", hist_resp.text)
+                self.assertIn("KX-HTTP-EDGE ↗", hist_resp.text)
 
                 with patch.object(
                     paper,
@@ -870,3 +875,1077 @@ class Phase5Tests(unittest.TestCase):
             )
         self.assertFalse(guard_res["ok"])
         self.assertIn("below", guard_res["error"])
+
+    def test_history_provenance_backfill_amend_prod_sync_and_csv(self) -> None:
+        # 1. Exact contributing bookmaker keys in _format_book_source & fetch_sportsbook_fair_probs
+        self.assertEqual(scanner._format_book_source("sharp", []), "sharp")
+        self.assertEqual(
+            scanner._format_book_source("sharp", ["pinnacle", "lowvig", "pinnacle"]),
+            "sharp (lowvig, pinnacle)",
+        )
+        self.assertEqual(
+            scanner._format_book_source("consensus", ["fanduel", "draftkings", "betmgm", "caesars"]),
+            "consensus (4: betmgm, caesars, draftkings, +1)",
+        )
+
+        future = (datetime.now(UTC) + timedelta(hours=6)).isoformat()
+        now = datetime.now(UTC).isoformat()
+
+        class DummyOddsResp:
+            status_code = 200
+            headers: dict[str, str] = {}
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> list[dict]:
+                return [
+                    {
+                        "commence_time": future,
+                        "home_team": "St Louis Blues",
+                        "away_team": "Chicago Blackhawks",
+                        "bookmakers": [
+                            {
+                                "key": "pinnacle",
+                                "markets": [
+                                    {
+                                        "key": "h2h",
+                                        "outcomes": [
+                                            {"name": "St Louis Blues", "price": 1.65},
+                                            {"name": "Chicago Blackhawks", "price": 2.35},
+                                        ],
+                                    }
+                                ],
+                            },
+                            {
+                                "key": "lowvig",
+                                "markets": [
+                                    {
+                                        "key": "h2h",
+                                        "outcomes": [
+                                            {"name": "St Louis Blues", "price": 1.67},
+                                            {"name": "Chicago Blackhawks", "price": 2.30},
+                                        ],
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ]
+
+        class DummyClient:
+            def get(self, *_args, **_kwargs) -> DummyOddsResp:
+                return DummyOddsResp()
+
+        with patch.object(scanner, "ODDS_API_KEY", "test-key"):
+            games = scanner.fetch_sportsbook_fair_probs(DummyClient(), "icehockey_nhl")  # type: ignore[arg-type]
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0]["source"], "sharp (lowvig, pinnacle)")
+
+        # 2. Seed edges and test live provenance capture on guarded paper & prod bets + amend
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES ('KX-HIST-SHARP', 'YES', 'NHL', 'ML', 'CHI @ STL', ?, 'Chicago Blackhawks', 0.29, 0.34, 0.015, 0.035, 'sharp (lowvig, pinnacle)', 100, 'open', ?)
+                """,
+                (future, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES ('KX-HIST-CONS', 'NO', 'NBA', 'SPREAD', '=BAD @ TEAM', ?, '+Evil Team', 0.41, 0.50, 0.018, 0.072, '=consensus (fanduel, draftkings)', 100, 'open', ?)
+                """,
+                (future, now),
+            )
+
+        with patch.object(
+            kalshi.kalshi_client,
+            "get_live_market_quote",
+            return_value={
+                "bid": 0.27,
+                "ask": 0.29,
+                "no_bid": 0.71,
+                "no_ask": 0.73,
+                "title": "CHI @ STL",
+                "subtitle": "Blackhawks",
+            },
+        ):
+            p_res = kalshi.kalshi_client.place_guarded_order(
+                ticker="KX-HIST-SHARP",
+                max_cost=Decimal("0.28"),
+                strategy_name="maker_1c_2pct",
+                side="YES",
+            )
+        self.assertTrue(p_res["ok"])
+        p_id = int(str(p_res["order_id"]).split("-")[1])
+        p_row = db.get_paper_order(p_id)
+        assert p_row is not None
+        self.assertEqual(p_row["team"], "Chicago Blackhawks")
+        self.assertEqual(p_row["book_source"], "sharp (lowvig, pinnacle)")
+        self.assertAlmostEqual(float(p_row["kalshi_ask_at_bet"]), 0.29, places=2)
+        self.assertAlmostEqual(float(p_row["net_edge_at_bet"]), 0.05, places=4)  # 0.34 - 0.28 - 0.01
+        self.assertEqual(p_row["expected_ev_dollars"], "0.05")
+
+        # Amend paper order qty 1 -> 5 (fee becomes 0.02 for 5x @ 0.28)
+        amend_res = kalshi.kalshi_client.amend_order(
+            order_id=str(p_id),
+            ticker="KX-HIST-SHARP",
+            new_price_dollars=0.28,
+            new_contracts=5,
+        )
+        self.assertTrue(amend_res["ok"])
+        p_amended = db.get_paper_order(p_id)
+        assert p_amended is not None
+        self.assertEqual(p_amended["fee_dollars"], "0.02")
+        self.assertEqual(p_amended["expected_ev_dollars"], "0.28")  # 5*(0.34-0.28)-0.02
+
+        # 3. Legacy row without stored provenance gets team/book_source backfilled on init_db()
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO paper_orders (
+                    kalshi_ticker, strategy, order_style, side, sport, market_type, matchup, commence_time,
+                    price_dollars, contracts, cost_dollars, fee_dollars, fair_prob_at_bet, status, created_at
+                ) VALUES ('KX-HIST-CONS', 'maker_1c_2pct', 'maker', 'no', 'NBA', 'SPREAD', '=BAD @ TEAM', ?, '0.40', 4, '1.60', '0.02', 0.50, 'filled', ?)
+                """,
+                (future, now),
+            )
+        db.init_db()
+        hist_paper = db.get_trade_history("paper")
+        cons_item = next(x for x in hist_paper if x["ticker"] == "KX-HIST-CONS")
+        self.assertEqual(cons_item["team"], "+Evil Team")
+        self.assertEqual(cons_item["book_source"], "=consensus (fanduel, draftkings)")
+        self.assertAlmostEqual(cons_item["entry_net_edge_pct"], 9.5, places=1)
+        self.assertEqual(cons_item["expected_ev"], "+0.38")  # 4*(0.50-0.40)-0.02
+
+        # Sharp filter + CSV export checks (columns 0..21 preserved + trailing columns 22..26 neutralized)
+        sharp_only = db.get_trade_history("paper", source="sharp")
+        self.assertEqual([x["ticker"] for x in sharp_only], ["KX-HIST-SHARP"])
+
+        csv_text = analytics.format_history_csv(hist_paper)
+        parsed = list(csv.reader(io.StringIO(csv_text)))
+        header = parsed[0]
+        self.assertEqual(header[7], "ticker")
+        self.assertEqual(
+            header[22:],
+            ["team", "book_source", "kalshi_ask_at_bet", "entry_net_edge_pct", "expected_ev"],
+        )
+        cons_csv_row = next(r for r in parsed[1:] if r[7] == "KX-HIST-CONS")
+        self.assertEqual(cons_csv_row[22], "'+Evil Team")
+        self.assertEqual(cons_csv_row[23], "'=consensus (fanduel, draftkings)")
+
+        # 4. Analytics summary before/after settlement & open exposure
+        perf_open = db.get_performance_analytics("paper")
+        self.assertEqual(perf_open["open_count"], 2)
+        self.assertEqual(perf_open["open_exposure"], "3.04")  # (1.40+0.02) + (1.60+0.02)
+        self.assertAlmostEqual(perf_open["all_avg_entry_edge_pct"], 7.55, places=2)
+
+        db.settle_paper_order(
+            next(x["id"] for x in hist_paper if x["ticker"] == "KX-HIST-SHARP"),
+            pnl_dollars="+3.58",
+            result="yes",
+            closing_price=0.33,
+        )
+        perf_after = db.get_performance_analytics("paper")
+        self.assertEqual(perf_after["by_source"][0]["label"], "sharp")
+        self.assertAlmostEqual(perf_after["avg_entry_edge_pct"], 5.6, places=1)
+
+        # 5. Prod order placement provenance + settlement fill verification safeguard
+        kalshi.TRADING_MODE = "prod"
+        kalshi.kalshi_client.configured = True
+        with (
+            patch.object(kalshi.kalshi_client, "_check_duplicate_ticker", return_value=None),
+            patch.object(
+                kalshi.kalshi_client,
+                "get_live_market_quote",
+                return_value={
+                    "bid": 0.27,
+                    "ask": 0.29,
+                    "no_bid": 0.71,
+                    "no_ask": 0.73,
+                    "title": "CHI @ STL",
+                    "subtitle": "Blackhawks",
+                },
+            ),
+            patch.object(kalshi.kalshi_client, "get_daily_spend_dollars", return_value=Decimal("0.00")),
+            patch.object(
+                kalshi.kalshi_client,
+                "get_balance",
+                return_value={"cash": "46.16", "portfolio": "1.00", "configured": "true"},
+            ),
+            patch.object(
+                kalshi.kalshi_client,
+                "_post_order_with_shard_retry",
+                return_value={"order": {"order_id": "ORD-FILLED-PARTIAL"}},
+            ),
+        ):
+            prod_res = kalshi.kalshi_client.place_guarded_order(
+                ticker="KX-HIST-SHARP",
+                max_cost=Decimal("1.12"),
+                strategy_name="maker_1c_2pct",
+                side="YES",
+            )
+        self.assertTrue(prod_res["ok"])
+        prod_row = db.get_order_by_kalshi_id("ORD-FILLED-PARTIAL")
+        assert prod_row is not None
+        self.assertEqual(prod_row["team"], "Chicago Blackhawks")
+        self.assertEqual(prod_row["book_source"], "sharp (lowvig, pinnacle)")
+        self.assertEqual(prod_row["expected_ev_dollars"], "0.22")  # 4*(0.34-0.28)-0.02
+
+        # Add a second open prod order that canceled unfilled on Kalshi
+        db.record_order(
+            ticker="KX-HIST-CONS",
+            env="prod",
+            side="no",
+            price="0.40",
+            contracts=2,
+            cost="0.80",
+            fair_prob=0.50,
+            order_id="ORD-EXPIRED-UNFILLED",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            fee_dollars="0.02",
+        )
+
+        sync_out = analytics.sync_prod_settlements(
+            batch_fetcher=lambda _t: {
+                "KX-HIST-SHARP": {"ticker": "KX-HIST-SHARP", "status": "finalized", "result": "yes"},
+                "KX-HIST-CONS": {"ticker": "KX-HIST-CONS", "status": "finalized", "result": "no"},
+            },
+            order_fetcher=lambda oid: (
+                {"status": "canceled", "fill_count": 0, "remaining_count": 2}
+                if oid == "ORD-EXPIRED-UNFILLED"
+                else {"status": "executed", "fill_count": 2, "remaining_count": 2}
+            ),
+        )
+        self.assertEqual(sync_out["canceled"], 1)
+        self.assertEqual(sync_out["filled"], 1)
+        self.assertEqual(sync_out["settled"], 1)
+
+        expired_row = db.get_order_by_kalshi_id("ORD-EXPIRED-UNFILLED")
+        assert expired_row is not None
+        self.assertEqual(expired_row["status"], "canceled")
+        self.assertIsNone(expired_row["settled_pnl_dollars"])
+
+        settled_partial = db.get_order_by_kalshi_id("ORD-FILLED-PARTIAL")
+        assert settled_partial is not None
+        self.assertEqual(settled_partial["contracts"], 2)
+        self.assertEqual(settled_partial["fee_dollars"], "0.01")
+        self.assertEqual(settled_partial["settled_pnl_dollars"], "1.43")  # 2 - 0.56 - 0.01
+
+        # Verify /history?source=sharp endpoint filters cleanly
+        with patch.dict(
+            os.environ,
+            {
+                "SPREAD_DISABLE_STREAM": "true",
+                "SPREAD_AUTH_MODE": "disabled",
+                "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                "SPREAD_COOKIE_SECURE": "false",
+            },
+        ):
+            with TestClient(app) as client:
+                filt = client.get("/history?source=sharp")
+                self.assertEqual(filt.status_code, 200)
+                self.assertIn("KX-HIST-SHARP", filt.text)
+                self.assertNotIn("ORD-EXPIRED-UNFILLED", filt.text)
+                self.assertIn("By Lead Source", filt.text)
+
+    def test_proof_diagnostics_svgs_adverse_selection_and_subtabs(self) -> None:
+        now_dt = datetime(2026, 12, 3, 18, 0, tzinfo=UTC)
+        near_game = (now_dt + timedelta(minutes=8)).isoformat()
+        in_window = (now_dt + timedelta(hours=3)).isoformat()
+        far_game = (now_dt + timedelta(hours=30)).isoformat()
+        old_created = (now_dt - timedelta(days=45)).isoformat()
+        old_settled = (now_dt - timedelta(days=44)).isoformat()
+        old_game = (now_dt - timedelta(days=44, hours=-4)).isoformat()
+
+        # 1. Verify prod orders.filled_at timestamp persistence
+        db.record_order(
+            ticker="KX-PROD-PROOF",
+            env="prod",
+            side="yes",
+            price="0.50",
+            contracts=10,
+            cost="5.00",
+            fair_prob=0.60,
+            order_id="ORD-PROOF-1",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            fee_dollars="0.09",
+            sport="NBA",
+            market_type="ML",
+            matchup="BOS @ NYK",
+            commence_time=far_game,
+            team="Boston Celtics",
+            book_source="sharp (pinnacle, lowvig)",
+        )
+        db.mark_order_filled("ORD-PROOF-1", filled_at=now_dt.isoformat())
+        prod_ord = db.get_order_by_kalshi_id("ORD-PROOF-1")
+        assert prod_ord is not None
+        self.assertEqual(prod_ord["filled_at"], now_dt.isoformat())
+
+        # 2. Build multi-month, multi-style paper dataset with canceled maker order for adverse selection
+        p_maker_win = db.record_paper_order(
+            ticker="KX-PROOF-WIN",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            side="yes",
+            price="0.30",
+            contracts=10,
+            cost="3.00",
+            fair_prob=0.40,
+            status="filled",
+            fee_dollars="0.04",
+            sport="NHL",
+            market_type="ML",
+            matchup="CHI @ STL",
+            commence_time=near_game,
+            team="Chicago Blackhawks",
+            book_source="sharp (pinnacle, lowvig)",
+        )
+        p_maker_canceled = db.record_paper_order(
+            ticker="KX-PROOF-CANC",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            side="yes",
+            price="0.45",
+            contracts=10,
+            cost="4.50",
+            fair_prob=0.52,
+            status="resting",
+            fee_dollars="0.05",
+            sport="NBA",
+            market_type="SPREAD",
+            matchup="MIA @ ORL",
+            commence_time=near_game,
+            team="Orlando Magic",
+            book_source="sharp (pinnacle)",
+        )
+        db.cancel_paper_order(p_maker_canceled)
+
+        # Capture pre-game CLV on both filled AND canceled maker orders (adverse selection tracking)
+        cap_n = analytics.capture_pregame_closing_lines(
+            "paper",
+            now=now_dt,
+            batch_fetcher=lambda _t: {
+                "KX-PROOF-WIN": {
+                    "ticker": "KX-PROOF-WIN",
+                    "status": "active",
+                    "yes_bid_dollars": "0.35",
+                    "yes_ask_dollars": "0.37",  # mid=0.36 => +6.0% CLV
+                },
+                "KX-PROOF-CANC": {
+                    "ticker": "KX-PROOF-CANC",
+                    "status": "active",
+                    "yes_bid_dollars": "0.55",
+                    "yes_ask_dollars": "0.57",  # mid=0.56 => +11.0% CLV
+                },
+            },
+        )
+        self.assertEqual(cap_n, 2)
+
+        db.settle_paper_order(
+            p_maker_win,
+            pnl_dollars="+6.96",
+            result="yes",
+            settled_at=(now_dt + timedelta(hours=2)).isoformat(),
+        )
+
+        # Settled losing taker order (same month)
+        p_taker_loss = db.record_paper_order(
+            ticker="KX-PROOF-LOSS",
+            strategy="taker_3pct",
+            order_style="taker",
+            side="yes",
+            price="0.55",
+            contracts=10,
+            cost="5.50",
+            fair_prob=0.62,
+            status="filled",
+            fee_dollars="0.18",
+            sport="NBA",
+            market_type="ML",
+            matchup="LAL @ DEN",
+            commence_time=in_window,
+            team="Denver Nuggets",
+            book_source="sharp (pinnacle)",
+        )
+        analytics.capture_pregame_closing_lines(
+            "paper",
+            now=now_dt + timedelta(hours=2, minutes=52),
+            batch_fetcher=lambda _t: {
+                "KX-PROOF-LOSS": {
+                    "ticker": "KX-PROOF-LOSS",
+                    "status": "active",
+                    "yes_bid_dollars": "0.57",
+                    "yes_ask_dollars": "0.59",  # mid=0.58 => +3.0% CLV
+                }
+            },
+        )
+        db.settle_paper_order(
+            p_taker_loss,
+            pnl_dollars="-5.68",
+            result="no",
+            settled_at=(now_dt + timedelta(hours=5)).isoformat(),
+        )
+
+        # Prior-month order (> 30d ago) for monthly ledger + timeframe filtering test
+        p_old = db.record_paper_order(
+            ticker="KX-PROOF-OLD",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            side="yes",
+            price="0.15",
+            contracts=10,
+            cost="1.50",
+            fair_prob=0.22,
+            status="filled",
+            fee_dollars="0.02",
+            sport="NFL",
+            market_type="TOTAL",
+            matchup="BUF @ KC",
+            commence_time=old_game,
+            team="Over 45.5",
+            book_source="consensus (betmgm, draftkings, fanduel, +1)",
+        )
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE paper_orders SET created_at = ?, filled_at = ? WHERE id = ?",
+                (old_created, old_created, p_old),
+            )
+            conn.execute(
+                "UPDATE paper_orders SET created_at = ?, filled_at = ? WHERE id = ?",
+                ((now_dt - timedelta(minutes=10)).isoformat(), (now_dt - timedelta(minutes=5)).isoformat(), p_maker_win),
+            )
+        db.settle_paper_order(
+            p_old,
+            pnl_dollars="-1.52",
+            result="no",
+            closing_price=0.14,
+            settled_at=old_settled,
+        )
+
+        proof = analytics.get_proof_diagnostics("paper", date_range="all")
+        self.assertEqual(len(proof["equity_series"]), 3)
+        self.assertIn("upper_2s", proof["equity_series"][-1])
+        self.assertIn("drawdown", proof["equity_series"][-1])
+        self.assertEqual(len(proof["monthly_ledger"]), 2)
+        self.assertEqual(proof["monthly_totals"]["months_count"], 2)
+
+        stats = proof["stats"]
+        self.assertEqual(stats["pregame_clv_n"], 2)
+        self.assertAlmostEqual(stats["clv_mean_pct"], 4.5, places=2)  # (6.0+3.0)/2 excluding canceled
+        self.assertIsNotNone(stats["clv_t_stat"])
+        self.assertIsNotNone(stats["clv_p_value"])
+        self.assertAlmostEqual(stats["beat_close_pct"], 100.0, places=1)
+        self.assertEqual(stats["brier_n"], 3)
+        self.assertIsNotNone(stats["brier_model"])
+        self.assertIsNotNone(stats["brier_kalshi"])
+        self.assertEqual(stats["longest_losing_streak"], 1)
+        self.assertEqual(stats["max_drawdown"], "-5.68")
+
+        maker_exec = next(r for r in proof["execution_rows"] if r["label"] == "Maker")
+        self.assertEqual(maker_exec["filled"], 2)
+        self.assertEqual(maker_exec["canceled"], 1)
+        self.assertAlmostEqual(maker_exec["filled_clv_pct"], 6.0, places=1)
+        self.assertAlmostEqual(maker_exec["canceled_clv_pct"], 11.0, places=1)
+        self.assertAlmostEqual(maker_exec["adverse_selection_gap_pct"], -5.0, places=1)
+        self.assertAlmostEqual(maker_exec["avg_fill_minutes"], 2.5, places=1)
+
+        depth_labels = {r["label"] for r in proof["source_depth_rows"]}
+        self.assertEqual(depth_labels, {"sharp (2+)", "sharp (1)", "consensus"})
+        self.assertEqual(len(proof["scale_projections"]), 4)
+        self.assertEqual(proof["readiness"]["verdict"], "COLLECTING DATA")
+
+        # Empty & populated checks for all 5 inline SVGs
+        for empty_svg in (
+            analytics.render_equity_svg([]),
+            analytics.render_drawdown_svg([]),
+            analytics.render_rolling_clv_svg([]),
+            analytics.render_calibration_svg([]),
+            analytics.render_monthly_bars_svg([]),
+        ):
+            self.assertIn("<svg", empty_svg)
+
+        self.assertIn("<polygon", analytics.render_equity_svg(proof["equity_series"]))
+        self.assertIn("<polygon", analytics.render_drawdown_svg(proof["equity_series"]))
+        self.assertIn("<polyline", analytics.render_rolling_clv_svg(proof["rolling_clv_series"]))
+        self.assertIn("<circle", analytics.render_calibration_svg(proof["calibration_buckets"]))
+        self.assertIn("<rect", analytics.render_monthly_bars_svg(proof["monthly_ledger"]))
+
+        # Date-range filtering & combined mode checks
+        hist_30d = db.get_trade_history("paper", date_range="30d")
+        self.assertNotIn("KX-PROOF-OLD", [x["ticker"] for x in hist_30d])
+        hist_combined = db.get_trade_history("combined")
+        self.assertIn("KX-PROD-PROOF", [x["ticker"] for x in hist_combined])
+        self.assertIn("KX-PROOF-WIN", [x["ticker"] for x in hist_combined])
+
+        # HTTP checks for all History sub-tabs & timeframe/mode params
+        with patch.dict(
+            os.environ,
+            {
+                "SPREAD_DISABLE_STREAM": "true",
+                "SPREAD_AUTH_MODE": "disabled",
+                "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                "SPREAD_COOKIE_SECURE": "false",
+            },
+        ):
+            with TestClient(app) as client:
+                r_ov = client.get("/history?section=overview")
+                self.assertEqual(r_ov.status_code, 200)
+                self.assertIn("Drawdown (Underwater)", r_ov.text)
+                self.assertIn("Automation Readiness", r_ov.text)
+
+                r_diag = client.get("/history?section=diagnostics")
+                self.assertEqual(r_diag.status_code, 200)
+                self.assertIn("Execution Quality &amp; Adverse Selection", r_diag.text)
+                self.assertIn("Edge-Bucket Monotonicity", r_diag.text)
+                self.assertIn("Bankroll Scale vs. $30/mo API", r_diag.text)
+
+                r_mon = client.get("/history?section=monthly")
+                self.assertEqual(r_mon.status_code, 200)
+                self.assertIn("Monthly Performance Ledger", r_mon.text)
+                self.assertIn("Total (2m)", r_mon.text)
+
+                r_comb = client.get("/history?section=journal&date_range=30d&history_mode=combined")
+                self.assertEqual(r_comb.status_code, 200)
+                self.assertIn("KX-PROD-PROOF", r_comb.text)
+                self.assertNotIn("KX-PROOF-OLD", r_comb.text)
+
+    def test_fractional_contracts_kelly_execution_settlement_and_reconciliation(
+        self,
+    ) -> None:
+        # 1. Strategy sub-cent fee & fractional Kelly sizing math
+        self.assertEqual(
+            strategy.exact_kalshi_fee_dollars(
+                Decimal("0.28"), Decimal("0.78"), 0.0175, subcent=True
+            ),
+            Decimal("0.0028"),
+        )
+        self.assertEqual(
+            strategy.exact_kalshi_fee_dollars(
+                Decimal("0.28"), Decimal("0.78"), 0.0175, subcent=False
+            ),
+            Decimal("0.01"),
+        )
+
+        frac_kelly = strategy.compute_kelly_sizing(
+            fair_prob=0.312,
+            price=Decimal("0.28"),
+            bankroll=Decimal("22.16"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            max_order=Decimal("5.00"),
+            allow_fractional=True,
+            subcent_fees=True,
+        )
+        self.assertEqual(frac_kelly["contracts"], 0.78)
+        self.assertEqual(frac_kelly["contracts_str"], "0.78")
+        self.assertEqual(frac_kelly["stake_dollars"], Decimal("0.22"))
+        self.assertEqual(frac_kelly["fee_dollars"], Decimal("0.0028"))
+        self.assertEqual(frac_kelly["expected_ev_dollars"], Decimal("0.02"))
+
+        tiny_kelly = strategy.compute_kelly_sizing(
+            fair_prob=0.312,
+            price=Decimal("0.28"),
+            bankroll=Decimal("0.50"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            max_order=Decimal("5.00"),
+            allow_fractional=True,
+            subcent_fees=True,
+        )
+        self.assertEqual(tiny_kelly["contracts"], 0)
+        self.assertEqual(tiny_kelly["capped_by"], "below_min_contract")
+        self.assertEqual(
+            strategy.format_kelly_label(
+                tiny_kelly, Decimal("0.28"), allow_fractional=True
+            ),
+            "Pass ($0.00 < 1¢)",
+        )
+
+        int_kelly = strategy.compute_kelly_sizing(
+            fair_prob=0.312,
+            price=Decimal("0.28"),
+            bankroll=Decimal("22.16"),
+            fee_coeff=0.0175,
+            kelly_fraction=0.25,
+            max_order=Decimal("5.00"),
+            allow_fractional=False,
+            subcent_fees=False,
+        )
+        self.assertEqual(int_kelly["contracts"], 0)
+        self.assertEqual(int_kelly["capped_by"], "below_min_contract")
+        self.assertEqual(
+            strategy.format_kelly_label(
+                int_kelly, Decimal("0.28"), allow_fractional=False
+            ),
+            "Pass ($0.22 < 28¢)",
+        )
+
+        future = (datetime.now(UTC) + timedelta(hours=6)).isoformat()
+        now = datetime.now(UTC).isoformat()
+
+        with (
+            patch.object(kalshi, "ALLOW_FRACTIONAL_CONTRACTS", True),
+            patch.object(kalshi, "SUBCENT_FEES", True),
+        ):
+            # 2. Fractional paper lifecycle (place -> amend -> partial close -> settle)
+            kalshi.TRADING_MODE = "paper"
+            with db.get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                        kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                        fractional_enabled, status, updated_at
+                    ) VALUES (
+                        'KX-FRAC-PAPER', 'YES', 'NHL', 'ML', 'CHI @ STL', ?, 'Chicago Blackhawks',
+                        0.29, 0.312, 0.0035, 0.0185, 'sharp (lowvig, pinnacle)', 100,
+                        1, 'open', ?
+                    )
+                    """,
+                    (future, now),
+                )
+
+            with patch.object(
+                kalshi.kalshi_client,
+                "get_live_market_quote",
+                return_value={
+                    "bid": 0.27,
+                    "ask": 0.29,
+                    "no_bid": 0.71,
+                    "no_ask": 0.73,
+                    "title": "CHI @ STL",
+                    "subtitle": "Blackhawks",
+                    "fractional_enabled": True,
+                },
+            ):
+                p_res = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KX-FRAC-PAPER",
+                    max_cost=Decimal("0.22"),
+                    strategy_name="maker_1c_2pct",
+                    side="YES",
+                )
+            self.assertTrue(p_res["ok"])
+            self.assertEqual(p_res["contracts"], 0.78)
+            self.assertEqual(p_res["cost"], "0.22")
+            self.assertEqual(p_res["fee"], "0.0028")
+
+            p_id = int(str(p_res["order_id"]).split("-")[1])
+            amend_res = kalshi.kalshi_client.amend_order(
+                order_id=str(p_id),
+                ticker="KX-FRAC-PAPER",
+                new_price_dollars=0.28,
+                new_contracts=1.25,
+            )
+            self.assertTrue(amend_res["ok"])
+            p_amended = db.get_paper_order(p_id)
+            assert p_amended is not None
+            self.assertEqual(p_amended["contracts"], 1.25)
+            self.assertEqual(p_amended["cost_dollars"], "0.35")
+            self.assertEqual(p_amended["fee_dollars"], "0.0045")
+
+            db.mark_paper_order_filled(p_id)
+            close_res = kalshi.kalshi_client.close_position(
+                "KX-FRAC-PAPER", "YES", 0.50, 0.34
+            )
+            self.assertTrue(close_res["ok"])
+            self.assertEqual(close_res["contracts"], "0.5")
+            p_kept = db.get_paper_order(p_id)
+            assert p_kept is not None
+            self.assertEqual(p_kept["contracts"], 0.75)
+            self.assertEqual(p_kept["cost_dollars"], "0.21")
+            self.assertEqual(p_kept["fee_dollars"], "0.0027")
+
+            settle_res = paper.settle_paper_markets(
+                batch_fetcher=lambda _t: {
+                    "KX-FRAC-PAPER": {
+                        "ticker": "KX-FRAC-PAPER",
+                        "status": "finalized",
+                        "result": "yes",
+                    }
+                }
+            )
+            self.assertEqual(settle_res["settled"], 1)
+            p_settled = db.get_paper_order(p_id)
+            assert p_settled is not None
+            self.assertEqual(p_settled["status"], "settled")
+            self.assertEqual(p_settled["settled_pnl_dollars"], "0.54")
+
+            # 3. Fractional prod order payload, get_order_status real fee extraction,
+            # sync_prod_settlements reconciliation, and proof variance cone
+            kalshi.TRADING_MODE = "prod"
+            kalshi.kalshi_client.configured = True
+            with db.get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                        kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                        fractional_enabled, status, updated_at
+                    ) VALUES (
+                        'KX-FRAC-PROD', 'YES', 'NHL', 'ML', 'CHI @ STL', ?, 'Chicago Blackhawks',
+                        0.29, 0.312, 0.0035, 0.0185, 'sharp (lowvig, pinnacle)', 100,
+                        1, 'open', ?
+                    )
+                    """,
+                    (future, now),
+                )
+
+            captured_payload: dict = {}
+
+            def _capture_post(
+                _ticker: str, payload: dict, _required_dollars: Decimal
+            ) -> dict:
+                captured_payload.update(payload)
+                return {"order": {"order_id": "ORD-FRAC-1"}}
+
+            with (
+                patch.object(
+                    kalshi.kalshi_client, "_check_duplicate_ticker", return_value=None
+                ),
+                patch.object(
+                    kalshi.kalshi_client,
+                    "get_live_market_quote",
+                    return_value={
+                        "bid": 0.27,
+                        "ask": 0.29,
+                        "no_bid": 0.71,
+                        "no_ask": 0.73,
+                        "title": "CHI @ STL",
+                        "subtitle": "Blackhawks",
+                        "fractional_enabled": True,
+                    },
+                ),
+                patch.object(
+                    kalshi.kalshi_client,
+                    "get_daily_spend_dollars",
+                    return_value=Decimal("0.00"),
+                ),
+                patch.object(
+                    kalshi.kalshi_client,
+                    "get_balance",
+                    return_value={
+                        "cash": "22.16",
+                        "portfolio": "0.00",
+                        "configured": "true",
+                    },
+                ),
+                patch.object(
+                    kalshi.kalshi_client,
+                    "_post_order_with_shard_retry",
+                    side_effect=_capture_post,
+                ),
+            ):
+                prod_res = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KX-FRAC-PROD",
+                    max_cost=Decimal("0.22"),
+                    strategy_name="maker_1c_2pct",
+                    side="YES",
+                )
+            self.assertTrue(prod_res["ok"])
+            self.assertEqual(captured_payload["count"], "0.78")
+            self.assertEqual(prod_res["contracts"], 0.78)
+            prod_before = db.get_order_by_kalshi_id("ORD-FRAC-1")
+            assert prod_before is not None
+            self.assertEqual(prod_before["fee_dollars"], "0.0028")
+
+            with patch.object(
+                kalshi.kalshi_client,
+                "request",
+                return_value={
+                    "order": {
+                        "status": "executed",
+                        "initial_count_fp": "0.78",
+                        "fill_count_fp": "0.50",
+                        "remaining_count_fp": "0.28",
+                        "maker_fees_dollars": "0.0018",
+                    }
+                },
+            ):
+                ord_status = kalshi.kalshi_client.get_order_status("ORD-FRAC-1")
+            self.assertEqual(
+                ord_status,
+                {
+                    "status": "executed",
+                    "fill_count": 0.5,
+                    "remaining_count": 0.28,
+                    "fee_dollars": "0.0018",
+                },
+            )
+
+            sync_out = analytics.sync_prod_settlements(
+                batch_fetcher=lambda _t: {
+                    "KX-FRAC-PROD": {
+                        "ticker": "KX-FRAC-PROD",
+                        "status": "finalized",
+                        "result": "yes",
+                    }
+                },
+                order_fetcher=lambda _oid: ord_status,
+            )
+            self.assertEqual(sync_out["settled"], 1)
+            prod_after = db.get_order_by_kalshi_id("ORD-FRAC-1")
+            assert prod_after is not None
+            self.assertEqual(prod_after["contracts"], 0.5)
+            self.assertEqual(prod_after["cost_dollars"], "0.14")
+            self.assertEqual(prod_after["fee_dollars"], "0.0018")
+            self.assertEqual(prod_after["settled_pnl_dollars"], "0.36")
+
+            diag = analytics.get_proof_diagnostics("prod")
+            self.assertEqual(len(diag["equity_series"]), 1)
+            self.assertGreater(
+                diag["equity_series"][0]["upper_1s"],
+                diag["equity_series"][0]["cumulative_ev"],
+            )
+
+            # 4. Leads / and /edges/live HTTP rendering (fractional vs integer-only)
+            kalshi.TRADING_MODE = "paper"
+            db.PAPER_STARTING_CASH = Decimal("22.16")
+            kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("0.00")
+            with db.get_conn() as conn:
+                conn.execute("DELETE FROM paper_orders")
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                        kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                        fractional_enabled, status, updated_at
+                    ) VALUES (
+                        'KX-FRAC-UI', 'YES', 'NHL', 'ML', 'CHI @ STL', ?, 'Chicago Blackhawks',
+                        0.29, 0.312, 0.0035, 0.0185, 'sharp (lowvig, pinnacle)', 100,
+                        1, 'open', ?
+                    )
+                    """,
+                    (future, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                        kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                        fractional_enabled, status, updated_at
+                    ) VALUES (
+                        'KX-INT-UI', 'YES', 'NHL', 'ML', 'NYR @ BOS', ?, 'New York Rangers',
+                        0.29, 0.312, 0.0035, 0.0185, 'sharp (lowvig, pinnacle)', 100,
+                        0, 'open', ?
+                    )
+                    """,
+                    (future, now),
+                )
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "SPREAD_DISABLE_STREAM": "true",
+                        "SPREAD_AUTH_MODE": "disabled",
+                        "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                        "SPREAD_COOKIE_SECURE": "false",
+                    },
+                ),
+                patch("spread.stream.hydrate_quotes_batch", return_value={}),
+            ):
+                with TestClient(app) as client:
+                    r_home = client.get("/")
+                    self.assertEqual(r_home.status_code, 200)
+                    self.assertIn('data-fractional="true"', r_home.text)
+                    self.assertIn('data-maker-contracts="0.78"', r_home.text)
+                    self.assertIn("0.78x", r_home.text)
+                    self.assertIn('value="0.22"', r_home.text)
+                    self.assertIn('data-fractional="false"', r_home.text)
+                    self.assertIn("Pass ($0.22 &lt; 28¢)", r_home.text)
+
+                    r_live = client.get("/edges/live")
+                    self.assertEqual(r_live.status_code, 200)
+                    live_edges = r_live.json()["edges"]
+                    self.assertIs(live_edges["KX-FRAC-UI-YES"]["fractional"], True)
+                    self.assertEqual(
+                        live_edges["KX-FRAC-UI-YES"]["maker_contracts"], "0.78"
+                    )
+                    self.assertEqual(
+                        live_edges["KX-FRAC-UI-YES"]["maker_kelly"], "0.22"
+                    )
+                    self.assertIs(live_edges["KX-INT-UI-YES"]["fractional"], False)
+                    self.assertEqual(
+                        live_edges["KX-INT-UI-YES"]["maker_contracts"], ""
+                    )
+                    self.assertEqual(
+                        live_edges["KX-INT-UI-YES"]["maker_kelly_label"],
+                        "Pass ($0.22 < 28¢)",
+                    )
+
+    def test_maker_min_edge_scanner_sorting_and_alerts(self) -> None:
+        future_iso = (datetime.now(UTC) + timedelta(hours=5)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        t_date = (
+            datetime.fromisoformat(future_iso.replace("Z", "+00:00"))
+            .astimezone(scanner.LOCAL_TZ)
+            .strftime("%y%b%d")
+            .upper()
+        )
+        games = [
+            {
+                "matchup": "Los Angeles Lakers @ Boston Celtics",
+                "home": "Boston Celtics",
+                "away": "Los Angeles Lakers",
+                "commence_time": future_iso,
+                "source": "sharp (lowvig, pinnacle)",
+                "teams": {"Boston Celtics": 0.525, "Los Angeles Lakers": 0.475},
+                "spreads": {},
+                "totals": {},
+            }
+        ]
+        frac_markets = [
+            {
+                "ticker": f"KXNBAGAME-{t_date}LALBOS-BOS",
+                "title": "Boston wins",
+                "yes_sub_title": "Boston",
+                "yes_bid_dollars": "0.48",
+                "yes_ask_dollars": "0.50",
+                "fractional_trading_enabled": True,
+            }
+        ]
+        int_markets = [
+            {
+                "ticker": f"KXNBAGAME-{t_date}LALBOS-BOS",
+                "title": "Boston wins",
+                "yes_sub_title": "Boston",
+                "yes_bid_dollars": "0.48",
+                "yes_ask_dollars": "0.50",
+                "fractional_trading_enabled": False,
+            }
+        ]
+
+        with (
+            patch.object(scanner, "ALLOW_FRACTIONAL_CONTRACTS", True),
+            patch.object(scanner, "SUBCENT_FEES", True),
+            patch.object(scanner, "MAX_ORDER_DOLLARS", Decimal("5.00")),
+            patch("spread.scanner.fetch_sportsbook_fair_probs", return_value=games),
+        ):
+            with patch(
+                "spread.scanner.fetch_kalshi_markets",
+                side_effect=lambda _c, s: frac_markets if s == "KXNBAGAME" else [],
+            ):
+                rep_maker_frac = scanner.scan_edges_with_report(
+                    sports=["basketball_nba"],
+                    market_types=["ML"],
+                    min_edge=0.02,
+                    respect_quota=False,
+                )
+            self.assertEqual(len(rep_maker_frac.opportunities), 1)
+            opp_frac = rep_maker_frac.opportunities[0]
+            self.assertAlmostEqual(
+                opp_frac.maker_net_edge or 0.0, 0.030627, places=5
+            )
+            self.assertAlmostEqual(opp_frac.net_edge, 0.007, places=4)
+
+            with patch(
+                "spread.scanner.fetch_kalshi_markets",
+                side_effect=lambda _c, s: int_markets if s == "KXNBAGAME" else [],
+            ):
+                rep_maker_int = scanner.scan_edges_with_report(
+                    sports=["basketball_nba"],
+                    market_types=["ML"],
+                    min_edge=0.02,
+                    respect_quota=False,
+                )
+            self.assertEqual(len(rep_maker_int.opportunities), 1)
+            opp_int = rep_maker_int.opportunities[0]
+            self.assertAlmostEqual(opp_int.maker_net_edge or 0.0, 0.030, places=5)
+
+            with patch(
+                "spread.scanner.fetch_kalshi_markets",
+                side_effect=lambda _c, s: frac_markets if s == "KXNBAGAME" else [],
+            ):
+                rep_taker = scanner.scan_edges_with_report(
+                    sports=["basketball_nba"],
+                    market_types=["ML"],
+                    min_edge=0.02,
+                    respect_quota=False,
+                    edge_basis="taker",
+                )
+            self.assertEqual(len(rep_taker.opportunities), 0)
+
+        # Alerts evaluate maker_net_edge and format Maker price & edge
+        captured_bodies: list[str] = []
+
+        def _alert_handler(req: httpx.Request) -> httpx.Response:
+            captured_bodies.append(req.content.decode("utf-8"))
+            return httpx.Response(200, request=req, json={"ok": True})
+
+        alerts.alert_manager.enabled = True
+        alerts.ALERT_PROVIDER = "ntfy"
+        alerts.ALERT_URL = "https://ntfy.sh/spread-maker-test"
+        with patch.object(alerts, "ALERT_MIN_EDGE", 0.025):
+            http_client = httpx.Client(transport=httpx.MockTransport(_alert_handler))
+            sent = alerts.alert_manager.notify_edges([opp_frac], http_client=http_client)
+        self.assertEqual(sent, 1)
+        self.assertIn("Maker @ 49c", captured_bodies[0])
+        self.assertIn("Ask 50c", captured_bodies[0])
+        self.assertIn("Maker Net +3.1%", captured_bodies[0])
+
+        # Leads sort uses maker_net_edge rather than taker net_edge, and UI renders Maker Min %
+        now = datetime.now(UTC).isoformat()
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                    fractional_enabled, status, updated_at
+                ) VALUES (
+                    'KX-MAKER-TOP', 'YES', 'NBA', 'ML', 'LAL @ BOS', ?, 'Boston Celtics',
+                    0.50, 0.530, 0.018, 0.005, 'sharp (lowvig, pinnacle)', 100,
+                    1, 'open', ?
+                )
+                """,
+                (future_iso, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                    fractional_enabled, status, updated_at
+                ) VALUES (
+                    'KX-MAKER-SECOND', 'YES', 'NBA', 'ML', 'NYK @ MIA', ?, 'Miami Heat',
+                    0.50, 0.528, 0.018, 0.015, 'sharp (lowvig, pinnacle)', 100,
+                    0, 'open', ?
+                )
+                """,
+                (future_iso, now),
+            )
+
+        with (
+            patch.object(kalshi, "ALLOW_FRACTIONAL_CONTRACTS", True),
+            patch.object(kalshi, "SUBCENT_FEES", True),
+            patch.object(kalshi, "MAX_ORDER_DOLLARS", Decimal("5.00")),
+            patch("spread.stream.hydrate_quotes_batch", return_value={}),
+            patch.dict(
+                os.environ,
+                {
+                    "SPREAD_DISABLE_STREAM": "true",
+                    "SPREAD_AUTH_MODE": "disabled",
+                    "SPREAD_ALLOW_INSECURE_LOCAL": "true",
+                    "SPREAD_COOKIE_SECURE": "false",
+                },
+            ),
+        ):
+            sorted_edges = _format_edges(db.get_open_edges(), sort_by="edge")
+            self.assertEqual(
+                [e["kalshi_ticker"] for e in sorted_edges],
+                ["KX-MAKER-TOP", "KX-MAKER-SECOND"],
+            )
+            with TestClient(app) as client:
+                r_dash = client.get("/")
+                self.assertEqual(r_dash.status_code, 200)
+                self.assertIn("Maker Min %", r_dash.text)
+                self.assertIn('value="2.0"', r_dash.text)

@@ -1,18 +1,54 @@
 <div id="history-panel" class="space-y-4">
+    <!-- Top Header & Mode Switcher -->
     <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-xs font-mono uppercase tracking-wider text-zinc-400">Performance &amp; Journal</h2>
-            <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300">{{ mode }}</span>
+            <div class="inline-flex rounded-lg bg-zinc-900 border border-zinc-800 p-0.5 text-[10px] font-mono">
+                {% for m_key, m_lbl in [("prod", "PROD"), ("paper", "PAPER"), ("combined", "COMBINED")] %}
+                <button type="button"
+                    hx-get="/history?section={{ section }}&amp;date_range={{ date_range }}&amp;history_mode={{ m_key }}&amp;sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;source={{ filters.source }}&amp;status={{ filters.status }}"
+                    hx-target="#history-panel" hx-swap="outerHTML"
+                    class="px-2 py-0.5 rounded {{ 'bg-indigo-600 text-white' if history_mode == m_key else 'text-zinc-400 hover:text-zinc-200' }}">
+                    {{ m_lbl }}
+                </button>
+                {% endfor %}
+            </div>
         </div>
         <div class="flex items-center gap-2">
-            <button type="button" hx-post="/history/sync" hx-target="#history-panel" hx-swap="outerHTML"
+            <button type="button"
+                hx-post="/history/sync?section={{ section }}&amp;date_range={{ date_range }}&amp;history_mode={{ history_mode }}"
+                hx-target="#history-panel" hx-swap="outerHTML"
                 class="px-2.5 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 text-sky-200 border border-sky-800 text-[11px] font-mono">
                 Sync CLV / Settlements
             </button>
-            <a href="/history/export.csv?sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;status={{ filters.status }}"
+            <a href="/history/export.csv?history_mode={{ history_mode }}&amp;date_range={{ date_range }}&amp;sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;source={{ filters.source }}&amp;status={{ filters.status }}"
                 class="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[11px] font-mono">
                 Export CSV
             </a>
+        </div>
+    </div>
+
+    <!-- Sub-Tabs & Timeframe Filter -->
+    <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+        <div class="inline-flex rounded-lg bg-zinc-900 border border-zinc-800 p-0.5">
+            {% for sec_key, sec_lbl in [("overview", "Overview"), ("diagnostics", "Diagnostics"), ("monthly", "Monthly"), ("journal", "Journal")] %}
+            <button type="button"
+                hx-get="/history?section={{ sec_key }}&amp;date_range={{ date_range }}&amp;history_mode={{ history_mode }}&amp;sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;source={{ filters.source }}&amp;status={{ filters.status }}"
+                hx-target="#history-panel" hx-swap="outerHTML"
+                class="px-2.5 py-1 rounded-md {{ 'bg-indigo-600 text-white font-semibold' if section == sec_key else 'text-zinc-400 hover:text-zinc-200' }}">
+                {{ sec_lbl }}
+            </button>
+            {% endfor %}
+        </div>
+        <div class="inline-flex rounded-lg bg-zinc-900 border border-zinc-800 p-0.5 text-[10px]">
+            {% for dr_key, dr_lbl in [("30d", "30D"), ("90d", "90D"), ("ytd", "YTD"), ("1y", "1Y"), ("all", "All")] %}
+            <button type="button"
+                hx-get="/history?section={{ section }}&amp;date_range={{ dr_key }}&amp;history_mode={{ history_mode }}&amp;sport={{ filters.sport }}&amp;market_type={{ filters.market_type }}&amp;strategy={{ filters.strategy }}&amp;source={{ filters.source }}&amp;status={{ filters.status }}"
+                hx-target="#history-panel" hx-swap="outerHTML"
+                class="px-2 py-0.5 rounded {{ 'bg-zinc-700 text-zinc-100 font-semibold' if date_range == dr_key else 'text-zinc-400 hover:text-zinc-200' }}">
+                {{ dr_lbl }}
+            </button>
+            {% endfor %}
         </div>
     </div>
 
@@ -22,6 +58,7 @@
     </div>
     {% endif %}
 
+    {% if section == 'overview' %}
     <!-- KPI Summary -->
     <div class="grid grid-cols-5 gap-2 text-xs font-mono">
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
@@ -29,11 +66,22 @@
             <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if analytics.realized_pnl_positive else 'text-rose-400' }}">
                 ${{ analytics.realized_pnl }}
             </div>
+            <div class="text-[10px] text-zinc-500">Exp EV ${{ analytics.expected_ev }}</div>
         </div>
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
             <div class="text-[10px] text-zinc-500 uppercase">ROI</div>
             <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if (analytics.roi_pct or 0) >= 0 else 'text-rose-400' }}">
                 {{ "%+.1f%%"|format(analytics.roi_pct) if analytics.roi_pct is not none else "—" }}
+            </div>
+            <div class="text-[10px] text-zinc-500">
+                Avg Edge
+                {% if analytics.avg_entry_edge_pct is not none %}
+                {{ "%+.1f%%"|format(analytics.avg_entry_edge_pct) }}
+                {% elif analytics.all_avg_entry_edge_pct is not none %}
+                {{ "%+.1f%%"|format(analytics.all_avg_entry_edge_pct) }} open
+                {% else %}
+                —
+                {% endif %}
             </div>
         </div>
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
@@ -44,6 +92,7 @@
                 <span class="text-[10px] font-normal text-zinc-400">({{ "%.0f"|format(analytics.win_rate_pct) }}%)</span>
                 {% endif %}
             </div>
+            <div class="text-[10px] text-zinc-500">{{ analytics.open_count }} open (${{ analytics.open_exposure }})</div>
         </div>
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
             <div class="text-[10px] text-zinc-500 uppercase">Avg CLV</div>
@@ -59,15 +108,41 @@
         </div>
     </div>
 
-    <!-- Equity Curve -->
-    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
-        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Cumulative Realized P&amp;L Curve</div>
-        {{ equity_svg | safe }}
+    <!-- Compact Readiness Strip -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+        <div class="flex items-center gap-2">
+            <span class="text-[10px] uppercase tracking-wider text-zinc-500">Automation Readiness</span>
+            <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if proof.readiness.verdict == 'READY' else ('bg-amber-950/70 text-amber-300 border-amber-800/70' if proof.readiness.verdict == 'PROMISING' else 'bg-zinc-800 text-zinc-300 border-zinc-700') }}">
+                {{ proof.readiness.verdict }} ({{ proof.readiness.passed_count }}/{{ proof.readiness.total_count }})
+            </span>
+        </div>
+        <div class="flex items-center gap-3 text-zinc-400">
+            <span>CLV p={{ proof.stats.clv_p_display }}</span>
+            <span>Max DD ${{ proof.stats.max_drawdown }}</span>
+            <button type="button"
+                hx-get="/history?section=diagnostics&amp;date_range={{ date_range }}&amp;history_mode={{ history_mode }}"
+                hx-target="#history-panel" hx-swap="outerHTML"
+                class="text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                Full Proof →
+            </button>
+        </div>
+    </div>
+
+    <!-- Equity Curve (+-1s / 2s Cone) & Drawdown -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 space-y-3">
+        <div>
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Cumulative Realized P&amp;L vs. Expected EV (±1σ / ±2σ)</div>
+            {{ equity_svg | safe }}
+        </div>
+        <div class="border-t border-zinc-800/80 pt-2">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1">Drawdown (Underwater)</div>
+            {{ drawdown_svg | safe }}
+        </div>
     </div>
 
     <!-- Breakdown Cards -->
     <div class="grid grid-cols-2 gap-3 text-xs font-mono">
-        {% for section_title, groups in [("By Sport", analytics.by_sport), ("By Market", analytics.by_market_type), ("By Strategy", analytics.by_strategy), ("By Side", analytics.by_side)] %}
+        {% for section_title, groups in [("By Sport", analytics.by_sport), ("By Market", analytics.by_market_type), ("By Strategy", analytics.by_strategy), ("By Side", analytics.by_side), ("By Lead Source", analytics.by_source)] %}
         <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">{{ section_title }}</div>
             {% if not groups %}
@@ -75,10 +150,13 @@
             {% else %}
             <div class="space-y-1.5">
                 {% for g in groups %}
-                <div class="flex items-center justify-between text-[11px]">
-                    <span class="text-zinc-200">{{ g.label }} <span class="text-zinc-500">({{ g.wins }}-{{ g.losses }})</span></span>
-                    <span class="{{ 'text-emerald-400' if g.pnl_positive else 'text-rose-400' }}">
+                <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <span class="text-zinc-200 truncate">{{ g.label }} <span class="text-zinc-500">({{ g.wins }}-{{ g.losses }})</span></span>
+                    <span class="shrink-0 {{ 'text-emerald-400' if g.pnl_positive else 'text-rose-400' }}">
                         ${{ g.pnl }}
+                        {% if g.avg_entry_edge_pct is not none %}
+                        <span class="text-zinc-400">· Edge {{ "%+.1f%%"|format(g.avg_entry_edge_pct) }}</span>
+                        {% endif %}
                         {% if g.avg_clv_pct is not none %}
                         <span class="text-zinc-400">· CLV {{ "%+.1f%%"|format(g.avg_clv_pct) }}</span>
                         {% endif %}
@@ -89,11 +167,317 @@
             {% endif %}
         </div>
         {% endfor %}
+
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">Model Calibration</div>
+            <div class="space-y-1.5 text-[11px]">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-zinc-400">Avg Entry Edge</span>
+                    <span class="text-zinc-200">
+                        {% if analytics.avg_entry_edge_pct is not none %}
+                        {{ "%+.2f%%"|format(analytics.avg_entry_edge_pct) }}
+                        {% elif analytics.all_avg_entry_edge_pct is not none %}
+                        {{ "%+.2f%%"|format(analytics.all_avg_entry_edge_pct) }} <span class="text-zinc-500">(open)</span>
+                        {% else %}
+                        —
+                        {% endif %}
+                    </span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-zinc-400">Avg CLV</span>
+                    <span class="{{ 'text-emerald-400' if (analytics.avg_clv_pct or 0) >= 0 else 'text-rose-400' }}">
+                        {{ "%+.2f%%"|format(analytics.avg_clv_pct) if analytics.avg_clv_pct is not none else "—" }}
+                    </span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-zinc-400">Expected EV</span>
+                    <span class="{{ 'text-emerald-400' if analytics.expected_ev_positive else 'text-rose-400' }}">
+                        ${{ analytics.expected_ev }}
+                        {% if analytics.open_count > 0 %}
+                        <span class="text-zinc-500">(open ${{ analytics.open_expected_ev }})</span>
+                        {% endif %}
+                    </span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-zinc-400">Realized P&amp;L</span>
+                    <span class="{{ 'text-emerald-400' if analytics.realized_pnl_positive else 'text-rose-400' }}">
+                        ${{ analytics.realized_pnl }}
+                    </span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-zinc-400">Open Exposure</span>
+                    <span class="text-zinc-300">{{ analytics.open_count }} (${{ analytics.open_exposure }})</span>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if section == 'diagnostics' %}
+    <!-- Statistical Proof KPI Strip -->
+    <div class="grid grid-cols-4 gap-2 text-xs font-mono">
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">CLV Proof ({{ proof.stats.clv_n }})</div>
+            <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if (proof.stats.clv_mean_pct or 0) >= 0 else 'text-rose-400' }}">
+                {{ "%+.2f%%"|format(proof.stats.clv_mean_pct) if proof.stats.clv_mean_pct is not none else "—" }}
+            </div>
+            <div class="text-[10px] text-zinc-500">
+                t={{ "%.2f"|format(proof.stats.clv_t_stat) if proof.stats.clv_t_stat is not none else "—" }} · p={{ proof.stats.clv_p_display }}
+            </div>
+            <div class="text-[10px] text-zinc-500">
+                Beat {{ "%.1f%%"|format(proof.stats.beat_close_pct) if proof.stats.beat_close_pct is not none else "—" }}
+                {% if proof.stats.clv_capture_ratio_pct is not none %}
+                · Cap {{ "%.0f%%"|format(proof.stats.clv_capture_ratio_pct) }}
+                {% endif %}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">P&amp;L Z-Score</div>
+            <div class="text-sm font-bold mt-0.5 {{ 'text-emerald-400' if (proof.stats.pnl_z_vs_zero or 0) >= 0 else 'text-rose-400' }}">
+                {{ "%+.2fσ"|format(proof.stats.pnl_z_vs_zero) if proof.stats.pnl_z_vs_zero is not none else "—" }}
+            </div>
+            <div class="text-[10px] text-zinc-500">p vs 0: {{ proof.stats.pnl_p_display }}</div>
+            <div class="text-[10px] text-zinc-500">
+                vs EV: {{ "%+.2fσ"|format(proof.stats.pnl_z_vs_ev) if proof.stats.pnl_z_vs_ev is not none else "—" }}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">Brier ({{ proof.stats.brier_n }})</div>
+            <div class="text-sm font-bold mt-0.5 text-zinc-200">
+                {{ "%.4f"|format(proof.stats.brier_model) if proof.stats.brier_model is not none else "—" }}
+            </div>
+            <div class="text-[10px] text-zinc-500">
+                Kalshi: {{ "%.4f"|format(proof.stats.brier_kalshi) if proof.stats.brier_kalshi is not none else "—" }}
+            </div>
+            <div class="text-[10px] {{ 'text-emerald-400' if (proof.stats.brier_skill_vs_kalshi_pct or 0) > 0 else 'text-zinc-500' }}">
+                Skill: {{ "%+.1f%%"|format(proof.stats.brier_skill_vs_kalshi_pct) if proof.stats.brier_skill_vs_kalshi_pct is not none else "—" }}
+            </div>
+        </div>
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-2.5">
+            <div class="text-[10px] text-zinc-500 uppercase">Risk &amp; Drag</div>
+            <div class="text-sm font-bold mt-0.5 text-rose-400">${{ proof.stats.max_drawdown }}</div>
+            <div class="text-[10px] text-zinc-500">
+                PF {{ "%.2f"|format(proof.stats.profit_factor) if proof.stats.profit_factor is not none else "—" }} · Streak -{{ proof.stats.longest_losing_streak }}
+            </div>
+            <div class="text-[10px] text-zinc-500">
+                Fee {{ "%.2f%%"|format(proof.stats.fee_pct_of_staked) if proof.stats.fee_pct_of_staked is not none else "—" }}
+                {% if proof.stats.avg_lockup_hours is not none %}
+                · {{ proof.stats.avg_lockup_hours }}h
+                {% endif %}
+            </div>
+        </div>
     </div>
 
+    <!-- Rolling CLV & Calibration Plots -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 space-y-3">
+        <div>
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Rolling CLV vs. Entry Net Edge</div>
+            {{ rolling_clv_svg | safe }}
+        </div>
+        <div class="border-t border-zinc-800/80 pt-2">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Probability Calibration (Model Fair vs. Actual Win %)</div>
+            {{ calibration_svg | safe }}
+        </div>
+    </div>
+
+    <!-- Execution & Adverse Selection Table -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-2">Execution Quality &amp; Adverse Selection</div>
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2">Style</th>
+                    <th class="p-2 text-right">Placed</th>
+                    <th class="p-2 text-right">Filled</th>
+                    <th class="p-2 text-right">Canceled</th>
+                    <th class="p-2 text-right">Fill %</th>
+                    <th class="p-2 text-right">Filled CLV</th>
+                    <th class="p-2 text-right">Canceled CLV</th>
+                    <th class="p-2 text-right">Adv Gap</th>
+                    <th class="p-2 text-right">Avg Fill</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for er in proof.execution_rows %}
+                <tr>
+                    <td class="p-2 text-zinc-200 font-semibold">{{ er.label }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ er.placed }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ er.filled }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ er.canceled }}</td>
+                    <td class="p-2 text-right text-zinc-200">{{ "%.1f%%"|format(er.fill_rate_pct) if er.fill_rate_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (er.filled_clv_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(er.filled_clv_pct) if er.filled_clv_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ "%+.2f%%"|format(er.canceled_clv_pct) if er.canceled_clv_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (er.adverse_selection_gap_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(er.adverse_selection_gap_pct) if er.adverse_selection_gap_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ (er.avg_fill_minutes|string ~ "m") if er.avg_fill_minutes is not none else "—" }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <!-- Diagnostic Bucket Tables -->
+    {% for tbl_title, rows in [
+        ("Edge-Bucket Monotonicity", proof.edge_buckets),
+        ("Price / Odds Zones", proof.price_buckets),
+        ("Lead-Time Before Game Start", proof.lead_time_buckets),
+        ("Lead Source Depth", proof.source_depth_rows),
+    ] %}
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-2">{{ tbl_title }}</div>
+        {% if not rows %}
+        <div class="text-xs font-mono text-zinc-500">No settled trades yet</div>
+        {% else %}
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2">Bucket</th>
+                    <th class="p-2 text-right">Bets (W-L)</th>
+                    <th class="p-2 text-right">Staked</th>
+                    <th class="p-2 text-right">Avg Edge</th>
+                    <th class="p-2 text-right">Avg CLV</th>
+                    <th class="p-2 text-right">Exp EV</th>
+                    <th class="p-2 text-right">Realized</th>
+                    <th class="p-2 text-right">ROI</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for r in rows %}
+                <tr>
+                    <td class="p-2 text-zinc-200">{{ r.label }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ r.trades }} ({{ r.wins }}-{{ r.losses }})</td>
+                    <td class="p-2 text-right text-zinc-300">${{ r.staked }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ "%+.1f%%"|format(r.avg_entry_edge_pct) if r.avg_entry_edge_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (r.avg_clv_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(r.avg_clv_pct) if r.avg_clv_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right text-indigo-300">${{ r.expected_ev }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if r.pnl_positive else 'text-rose-400' }}">${{ r.pnl }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (r.roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(r.roi_pct) if r.roi_pct is not none else "—" }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+    {% endfor %}
+
+    <!-- Automation Readiness Scorecard & Bankroll Projections -->
+    <div class="grid grid-cols-2 gap-3 text-xs font-mono">
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+            <div class="flex items-center justify-between gap-2 mb-2">
+                <span class="text-[10px] uppercase tracking-wider text-zinc-500">Automation Readiness</span>
+                <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if proof.readiness.verdict == 'READY' else ('bg-amber-950/70 text-amber-300 border-amber-800/70' if proof.readiness.verdict == 'PROMISING' else 'bg-zinc-800 text-zinc-300 border-zinc-700') }}">
+                    {{ proof.readiness.verdict }}
+                </span>
+            </div>
+            <div class="space-y-2 text-[11px]">
+                {% for c in proof.readiness.criteria %}
+                <div class="flex items-start justify-between gap-2">
+                    <div>
+                        <div class="text-zinc-200">{{ c.name }}</div>
+                        <div class="text-[10px] text-zinc-500">{{ c.detail }}</div>
+                    </div>
+                    <span class="shrink-0 text-[10px] px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if c.passed else 'bg-zinc-800 text-zinc-400 border-zinc-700' }}">
+                        {{ "PASS" if c.passed else "PENDING" }}
+                    </span>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Bankroll Scale vs. $30/mo API</div>
+            <div class="text-[10px] text-zinc-500 mb-2">{{ proof.projection_meta.edge_basis }} · {{ proof.projection_meta.volume_basis }}</div>
+            <table class="w-full text-left text-[11px] font-mono">
+                <thead>
+                    <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                        <th class="p-1">Bankroll</th>
+                        <th class="p-1 text-right">Est EV/mo</th>
+                        <th class="p-1 text-right">Net (-$30)</th>
+                        <th class="p-1 text-right">API %</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-zinc-800">
+                    {% for sp in proof.scale_projections %}
+                    <tr>
+                        <td class="p-1 text-zinc-200">${{ sp.bankroll }}</td>
+                        <td class="p-1 text-right text-indigo-300">${{ sp.monthly_ev }}</td>
+                        <td class="p-1 text-right {{ 'text-emerald-400' if sp.net_positive else 'text-rose-400' }}">${{ sp.net_after_api }}</td>
+                        <td class="p-1 text-right text-zinc-400">{{ "%.0f%%"|format(sp.api_pct_of_ev) if sp.api_pct_of_ev is not none else "—" }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if section == 'monthly' %}
+    <!-- Monthly Bar Chart -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">Monthly Realized P&amp;L vs. Expected EV</div>
+        {{ monthly_bars_svg | safe }}
+    </div>
+
+    <!-- Monthly Performance Ledger -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-2">Monthly Performance Ledger</div>
+        {% if not proof.monthly_ledger %}
+        <div class="text-xs font-mono text-zinc-500">No settled trades yet</div>
+        {% else %}
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2">Month</th>
+                    <th class="p-2 text-right">W-L</th>
+                    <th class="p-2 text-right">Staked</th>
+                    <th class="p-2 text-right">Fees</th>
+                    <th class="p-2 text-right">Edge</th>
+                    <th class="p-2 text-right">CLV</th>
+                    <th class="p-2 text-right">Exp EV</th>
+                    <th class="p-2 text-right">Realized</th>
+                    <th class="p-2 text-right">ROI</th>
+                    <th class="p-2 text-right">Net -$30</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for mr in proof.monthly_ledger %}
+                <tr>
+                    <td class="p-2 text-zinc-200 whitespace-nowrap">{{ mr.month }}</td>
+                    <td class="p-2 text-right text-zinc-400 whitespace-nowrap">{{ mr.wins }}-{{ mr.losses }}</td>
+                    <td class="p-2 text-right text-zinc-300">${{ mr.staked }}</td>
+                    <td class="p-2 text-right text-zinc-400">${{ mr.fees }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ "%+.1f%%"|format(mr.avg_entry_edge_pct) if mr.avg_entry_edge_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (mr.avg_clv_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(mr.avg_clv_pct) if mr.avg_clv_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right text-indigo-300">${{ mr.expected_ev }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if mr.pnl_positive else 'text-rose-400' }}">${{ mr.pnl }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (mr.roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(mr.roi_pct) if mr.roi_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if mr.net_after_api_positive else 'text-rose-400' }}">${{ mr.net_after_api }}</td>
+                </tr>
+                {% endfor %}
+                <tr class="border-t border-zinc-700 font-semibold bg-zinc-950/60">
+                    <td class="p-2 text-zinc-100">Total ({{ proof.monthly_totals.months_count }}m)</td>
+                    <td class="p-2 text-right text-zinc-300">{{ proof.monthly_totals.wins }}-{{ proof.monthly_totals.losses }}</td>
+                    <td class="p-2 text-right text-zinc-200">${{ proof.monthly_totals.staked }}</td>
+                    <td class="p-2 text-right text-zinc-400">${{ proof.monthly_totals.fees }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ "%+.1f%%"|format(proof.monthly_totals.avg_entry_edge_pct) if proof.monthly_totals.avg_entry_edge_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (proof.monthly_totals.avg_clv_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(proof.monthly_totals.avg_clv_pct) if proof.monthly_totals.avg_clv_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right text-indigo-300">${{ proof.monthly_totals.expected_ev }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if proof.monthly_totals.pnl_positive else 'text-rose-400' }}">${{ proof.monthly_totals.pnl }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (proof.monthly_totals.roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(proof.monthly_totals.roi_pct) if proof.monthly_totals.roi_pct is not none else "—" }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if proof.monthly_totals.net_after_api_positive else 'text-rose-400' }}">${{ proof.monthly_totals.net_after_api }}</td>
+                </tr>
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {% if section in ('overview', 'journal') %}
     <!-- Filters -->
     <form hx-get="/history" hx-target="#history-panel" hx-swap="outerHTML"
         class="bg-zinc-900/60 border border-zinc-800 rounded-xl p-2.5 flex flex-wrap items-center gap-2 text-xs font-mono">
+        <input type="hidden" name="section" value="{{ section }}" />
+        <input type="hidden" name="date_range" value="{{ date_range }}" />
+        <input type="hidden" name="history_mode" value="{{ history_mode }}" />
         <select name="sport" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
             <option value="">All Sports</option>
             {% for sp in sport_options %}
@@ -112,6 +496,12 @@
             <option value="{{ st }}" {{ 'selected' if filters.strategy == st else '' }}>{{ st }}</option>
             {% endfor %}
         </select>
+        <select name="source" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
+            <option value="">All Sources</option>
+            {% for src in source_options %}
+            <option value="{{ src }}" {{ 'selected' if filters.source == src else '' }}>{{ src }}</option>
+            {% endfor %}
+        </select>
         <select name="status" class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs">
             <option value="">All Statuses</option>
             {% for sname in ["resting", "open", "filled", "closed", "settled", "canceled"] %}
@@ -122,56 +512,101 @@
     </form>
 
     <!-- Trade Journal -->
-    <div class="bg-zinc-900 border border-zinc-800 rounded-xl overflow-x-auto">
-        {% if not trades %}
-        <div class="p-4 text-xs text-zinc-400">No trades match current filters.</div>
-        {% else %}
-        <table class="w-full text-left text-[11px] font-mono">
-            <thead>
-                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
-                    <th class="p-2.5">Trade</th>
-                    <th class="p-2.5">Side / Strat</th>
-                    <th class="p-2.5">Entry / Close</th>
-                    <th class="p-2.5">CLV</th>
-                    <th class="p-2.5 text-right">Status / P&amp;L</th>
-                </tr>
-            </thead>
-            <tbody class="divide-y divide-zinc-800">
-                {% for t in trades %}
-                <tr>
-                    <td class="p-2.5">
-                        <div class="text-zinc-200">{{ t.ticker }}</div>
-                        <div class="text-[10px] text-zinc-500">{{ t.sport or '—' }} {{ t.market_type or '' }} · {{ t.matchup or t.created_at[:10] }}</div>
-                    </td>
-                    <td class="p-2.5 whitespace-nowrap">
-                        <span class="{{ 'text-emerald-300' if t.side == 'YES' else 'text-rose-300' }}">{{ t.side }}</span>
-                        <span class="text-zinc-400">· {{ t.contracts }}x</span>
-                        <div class="text-[10px] text-zinc-500">{{ t.strategy }}</div>
-                    </td>
-                    <td class="p-2.5 whitespace-nowrap">
-                        <div class="text-zinc-200">${{ t.price }} (${{ t.cost }})</div>
-                        <div class="text-[10px] text-zinc-500">
-                            Close: {{ '$' ~ t.closing_price if t.closing_price else '—' }}
-                            {% if t.clv_is_pregame %}(pre){% endif %}
-                        </div>
-                    </td>
-                    <td class="p-2.5 whitespace-nowrap">
-                        {% if t.clv_pct is not none %}
-                        <span class="{{ 'text-emerald-400' if t.clv_pct >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(t.clv_pct) }}</span>
-                        {% else %}
-                        <span class="text-zinc-500">—</span>
-                        {% endif %}
-                    </td>
-                    <td class="p-2.5 text-right whitespace-nowrap">
-                        <div class="text-zinc-300">{{ t.status }}{% if t.settlement_result %} ({{ t.settlement_result }}){% endif %}</div>
-                        {% if t.pnl %}
-                        <div class="font-semibold {{ 'text-emerald-400' if t.pnl_positive else 'text-rose-400' }}">${{ t.pnl }}</div>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-        {% endif %}
+    {% if not trades %}
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4 text-xs text-zinc-400">
+        No trades match current filters.
     </div>
+    {% else %}
+    <div class="space-y-2.5">
+        {% for t in trades %}
+        <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 text-xs font-mono {{ 'opacity-65' if t.status == 'canceled' else '' }}">
+            <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800/70' if t.side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800/70' }}">
+                            BUY {{ t.side }}
+                        </span>
+                        <span class="font-semibold text-sm text-zinc-100">{{ t.team or t.ticker }}</span>
+                        {% if history_mode == 'combined' %}
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-400 border border-zinc-800">{{ t.mode }}</span>
+                        {% endif %}
+                        {% if t.sport %}
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ t.sport }}</span>
+                        {% endif %}
+                        {% if t.market_type %}
+                        <span class="text-[10px] uppercase px-1.5 py-0.5 rounded {{ 'bg-indigo-950 text-indigo-300 border border-indigo-800/70' if t.market_type == 'ML' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if t.market_type == 'SPREAD' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                            {{ t.market_type }}
+                        </span>
+                        {% endif %}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 mt-1 text-[11px]">
+                        {% if t.matchup %}
+                        <span class="text-zinc-400">{{ t.matchup }}</span>
+                        {% endif %}
+                        <a href="{{ t.kalshi_url }}" target="_blank" rel="noopener noreferrer"
+                            class="text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                            {{ t.ticker }} ↗
+                        </a>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 mt-1 text-[10px] text-zinc-500">
+                        <span>Placed {{ t.placed_display or t.created_at[:10] }}</span>
+                        {% if t.commence_display %}
+                        <span>· Game {{ t.commence_display }}</span>
+                        {% endif %}
+                        {% if t.settled_display %}
+                        <span>· Settled {{ t.settled_display }}</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="text-right shrink-0">
+                    <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if t.status in ('filled', 'settled', 'closed') and t.pnl_positive else ('bg-rose-950 text-rose-300 border-rose-800/70' if t.status in ('settled', 'closed') and not t.pnl_positive else ('bg-sky-950/70 text-sky-200 border-sky-800' if t.status in ('open', 'resting') else 'bg-zinc-800 text-zinc-400 border-zinc-700')) }}">
+                        {{ t.status }}{% if t.settlement_result %} ({{ t.settlement_result }}){% endif %}
+                    </span>
+                    {% if t.pnl %}
+                    <div class="text-sm font-bold mt-1 {{ 'text-emerald-400' if t.pnl_positive else 'text-rose-400' }}">
+                        ${{ t.pnl }}
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="grid grid-cols-4 gap-2 mt-2.5 bg-zinc-950/60 rounded-lg p-2.5 text-[11px]">
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Entry</span>
+                    <div class="text-zinc-200">${{ t.price }} × {{ t.contracts_str or t.contracts }} <span class="text-zinc-400">(${{ t.cost }})</span></div>
+                    <div class="text-[10px] text-zinc-500 truncate">
+                        {% if t.kalshi_ask_cents is not none %}Ask {{ t.kalshi_ask_cents }}¢ · {% endif %}Fee ${{ t.fee }}
+                    </div>
+                </div>
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Lead / Fair</span>
+                    <div class="text-zinc-200">Fair {{ "%.1f"|format(t.fair_prob) }}%</div>
+                    <div class="text-[10px] text-zinc-400 truncate" title="{{ t.book_source or '' }}">{{ t.book_source or '—' }}</div>
+                </div>
+                <div class="min-w-0">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Net Edge / EV</span>
+                    <div class="{{ 'text-emerald-400' if (t.entry_net_edge_pct or 0) >= 0 else 'text-rose-400' }}">
+                        {{ "%+.1f%%"|format(t.entry_net_edge_pct) if t.entry_net_edge_pct is not none else "—" }}
+                    </div>
+                    <div class="text-[10px] text-zinc-400 truncate" title="EV ${{ t.expected_ev }} · {{ t.strategy_label }}">
+                        EV ${{ t.expected_ev }} · {{ t.strategy_label }}
+                    </div>
+                </div>
+                <div class="min-w-0 text-right">
+                    <span class="text-[10px] text-zinc-500 uppercase block">Close / CLV</span>
+                    {% if t.clv_pct is not none %}
+                    <div class="{{ 'text-emerald-400' if t.clv_pct >= 0 else 'text-rose-400' }}">{{ "%+.2f%%"|format(t.clv_pct) }}</div>
+                    {% else %}
+                    <div class="text-zinc-500">—</div>
+                    {% endif %}
+                    <div class="text-[10px] text-zinc-500 truncate">
+                        Close {{ '$' ~ t.closing_price if t.closing_price else '—' }}{% if t.clv_is_pregame %} (pre){% endif %}
+                    </div>
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% endif %}
 </div>

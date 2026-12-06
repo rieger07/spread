@@ -184,6 +184,8 @@ class Settings:
 
     kelly_fraction: float
     enforce_taker_depth: bool
+    allow_fractional_contracts: bool
+    subcent_fees: bool
 
     def validate_startup(self) -> list[str]:
         """Run startup consistency checks.
@@ -443,6 +445,14 @@ def load_settings(
         source.get("SPREAD_ENFORCE_TAKER_DEPTH"),
         False,
     )
+    allow_fractional_contracts = _parse_bool(
+        source.get("SPREAD_ALLOW_FRACTIONAL_CONTRACTS"),
+        True,
+    )
+    subcent_fees = _parse_bool(
+        source.get("SPREAD_SUBCENT_FEES"),
+        True,
+    )
 
     return Settings(
         trading_mode=trading_mode,
@@ -488,6 +498,8 @@ def load_settings(
         alert_rearm_delta=alert_rearm_delta,
         kelly_fraction=kelly_fraction,
         enforce_taker_depth=enforce_taker_depth,
+        allow_fractional_contracts=allow_fractional_contracts,
+        subcent_fees=subcent_fees,
     )
 
 

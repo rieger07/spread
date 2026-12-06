@@ -28,12 +28,13 @@ def _parse_dollars(val: Any) -> float | None:
         return None
 
 
-def _empty_quote() -> dict[str, float | str | None]:
+def _empty_quote() -> dict[str, float | str | bool | None]:
     return {
         "bid": None,
         "ask": None,
         "title": "",
         "subtitle": "",
+        "fractional_enabled": None,
         "meta_hydrated_at": None,
         "updated_at": None,
     }
@@ -41,7 +42,7 @@ def _empty_quote() -> dict[str, float | str | None]:
 
 def hydrate_quotes_batch(
     tickers: list[str], force: bool = False
-) -> dict[str, dict[str, float | str | None]]:
+) -> dict[str, dict[str, float | str | bool | None]]:
     """Return cached quotes and batch-hydrate any missing/stale entries in one REST pass."""
     unique = sorted({t for t in tickers if t})
     if not unique:
@@ -95,6 +96,13 @@ def hydrate_quotes_batch(
                 ask = float(m["yes_ask"]) / 100.0
             title = (m.get("title") or "").strip()
             subtitle = (m.get("yes_sub_title") or m.get("subtitle") or "").strip()
+            frac_raw = m.get("fractional_trading_enabled")
+            frac_prev = prev.get("fractional_enabled")
+            frac_val: bool | None = (
+                bool(frac_raw)
+                if frac_raw is not None
+                else (bool(frac_prev) if isinstance(frac_prev, bool) else None)
+            )
 
             final_bid = bid if bid is not None else prev["bid"]
             final_ask = ask if ask is not None else prev["ask"]
@@ -109,12 +117,14 @@ def hydrate_quotes_batch(
                 subtitle=final_subtitle,
                 meta_hydrated_at=now_iso,
                 updated_at=now_iso,
+                fractional_enabled=frac_val,
             )
             quotes[t] = {
                 "bid": final_bid,
                 "ask": final_ask,
                 "title": final_title,
                 "subtitle": final_subtitle,
+                "fractional_enabled": frac_val,
                 "meta_hydrated_at": now_iso,
                 "updated_at": now_iso,
             }

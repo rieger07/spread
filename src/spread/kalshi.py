@@ -16,7 +16,12 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
 from spread import db
 from spread.config import resolve_trading_mode, settings
-from spread.strategy import STRATEGIES, exact_kalshi_fee_dollars
+from spread.strategy import (
+    STRATEGIES,
+    exact_kalshi_fee_dollars,
+    format_contracts,
+    format_fee_dollars,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,8 @@ PREVENT_DUPLICATE_TICKER = settings.prevent_duplicate_ticker
 BALANCE_CACHE_TTL_SECONDS = settings.kalshi_balance_cache_ttl
 KELLY_FRACTION = settings.kelly_fraction
 ENFORCE_TAKER_DEPTH = settings.enforce_taker_depth
+ALLOW_FRACTIONAL_CONTRACTS = settings.allow_fractional_contracts
+SUBCENT_FEES = settings.subcent_fees
 
 SERIES_SLUGS: dict[str, str] = {
     "kxnflgame": "nfl-game",
@@ -469,6 +476,8 @@ class KalshiClient:
 
         title = (m.get("title") or "").strip()
         subtitle = (m.get("yes_sub_title") or m.get("subtitle") or "").strip()
+        frac_raw = m.get("fractional_trading_enabled")
+        frac_val: bool | None = bool(frac_raw) if frac_raw is not None else None
         db.upsert_kalshi_snapshot(
             ticker=ticker,
             ask=ask,
@@ -476,6 +485,7 @@ class KalshiClient:
             title=title,
             subtitle=subtitle,
             updated_at=datetime.now(UTC).isoformat(),
+            fractional_enabled=frac_val,
         )
         return {
             "bid": bid,
@@ -484,6 +494,7 @@ class KalshiClient:
             "no_ask": no_ask,
             "title": title,
             "subtitle": subtitle,
+            "fractional_enabled": bool(frac_raw),
         }
 
     @staticmethod
@@ -762,7 +773,7 @@ class KalshiClient:
                     {
                         "ticker": r["kalshi_ticker"],
                         "side": outcome_side,
-                        "contracts": f"{r['contracts']}",
+                        "contracts": format_contracts(r["contracts"]),
                         "cost": r["cost_dollars"],
                         "avg_price": r["price_dollars"],
                     }
@@ -879,11 +890,15 @@ class KalshiClient:
             return {"ok": False, "error": "Contracts must be greater than 0"}
 
         if TRADING_MODE == "paper":
-            if qty_dec != qty_dec.to_integral_value():
-                return {"ok": False, "error": "Paper contracts must be a whole number"}
+            qty_quant = qty_dec.quantize(Decimal("0.01"))
+            if qty_quant < Decimal("0.01") or qty_dec != qty_quant:
+                return {
+                    "ok": False,
+                    "error": "Paper contracts must be at least 0.01 (max 2 decimals)",
+                }
             try:
                 pnl = db.close_paper_position(
-                    ticker, exit_price, contracts=int(qty_dec)
+                    ticker, exit_price, contracts=qty_quant
                 )
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
@@ -891,7 +906,7 @@ class KalshiClient:
                 "ok": True,
                 "mode": "paper",
                 "ticker": ticker,
-                "contracts": f"{int(qty_dec)}",
+                "contracts": format_contracts(qty_quant),
                 "price": f"{exit_price:.2f}",
                 "order_id": f"PAPER-CLOSE ({pnl:+.2f})",
             }
@@ -947,7 +962,7 @@ class KalshiClient:
                             "outcome_side": outcome_side,
                             "book_side": book_side,
                             "price": r["price_dollars"],
-                            "contracts": f"{r['contracts']}",
+                            "contracts": format_contracts(r["contracts"]),
                             "cost": r["cost_dollars"],
                             "status": r["status"],
                             "strategy": r["strategy"],
@@ -1043,6 +1058,96 @@ class KalshiClient:
             return Decimal(local_row["cost_dollars"]).quantize(Decimal("0.01"))
         return Decimal("0.00")
 
+    def get_order_status(self, order_id: str) -> dict[str, Any] | None:
+        """Fetch current status, fill counts, and fees for a Kalshi order, or None on error."""
+        if not self.configured or not order_id:
+            return None
+        try:
+            data = self.request(
+                "GET", f"/portfolio/orders/{order_id}", max_429_retries=1
+            )
+            o = data.get("order", data)
+            status = str(o.get("status") or "").strip().lower()
+            remaining_count = Decimal(
+                str(o.get("remaining_count_fp") or o.get("remaining_count") or "0")
+            ).quantize(Decimal("0.01"))
+            total_count = Decimal(
+                str(
+                    o.get("initial_count_fp")
+                    or o.get("count_fp")
+                    or o.get("count")
+                    or "0"
+                )
+            ).quantize(Decimal("0.01"))
+            fill_raw = o.get("fill_count_fp")
+            if fill_raw is None:
+                fill_raw = o.get("fill_count")
+            if fill_raw is not None:
+                fill_count = Decimal(str(fill_raw)).quantize(Decimal("0.01"))
+            elif status == "executed":
+                fill_count = max(Decimal("0.00"), total_count - remaining_count)
+            else:
+                fill_count = Decimal("0.00")
+
+            fee_total_dec = Decimal("0.00")
+            has_fee = False
+            for d_key, c_key in (
+                ("taker_fees_dollars", "taker_fees"),
+                ("maker_fees_dollars", "maker_fees"),
+            ):
+                if o.get(d_key) is not None:
+                    fee_total_dec += Decimal(str(o[d_key]))
+                    has_fee = True
+                elif o.get(c_key) is not None:
+                    fee_total_dec += Decimal(str(o[c_key])) / Decimal(100)
+                    has_fee = True
+            actual_fee_str = format_fee_dollars(fee_total_dec) if has_fee else None
+
+            return {
+                "status": status,
+                "fill_count": (
+                    int(fill_count)
+                    if fill_count == fill_count.to_integral_value()
+                    else float(fill_count)
+                ),
+                "remaining_count": (
+                    int(remaining_count)
+                    if remaining_count == remaining_count.to_integral_value()
+                    else float(remaining_count)
+                ),
+                "fee_dollars": actual_fee_str,
+            }
+        except Exception as exc:
+            logger.warning("Failed to fetch Kalshi order status for %s: %s", order_id, exc)
+            return None
+
+    @staticmethod
+    def _amended_entry_metrics(
+        fair_prob: float,
+        strategy_name: str,
+        order_style: str,
+        price: Decimal,
+        contracts: Decimal,
+        *,
+        subcent: bool = False,
+    ) -> tuple[str, float | None, str]:
+        strat = STRATEGIES.get(strategy_name, STRATEGIES["taker_3pct"])
+        is_maker = order_style == "maker" or (not order_style and strat.prefer_maker)
+        fee_coeff = strat.maker_fee_rate if is_maker else strat.taker_fee_coeff
+        fee_total = exact_kalshi_fee_dollars(
+            price, contracts, coeff=fee_coeff, subcent=subcent
+        )
+        eff_fee = (float(fee_total) / float(contracts)) if contracts > 0 else 0.0
+        net_edge = (
+            round(float(fair_prob) - float(price) - eff_fee, 6)
+            if contracts > 0
+            else None
+        )
+        expected_ev = (
+            contracts * (Decimal(str(fair_prob)) - price) - fee_total
+        ).quantize(Decimal("0.01"))
+        return format_fee_dollars(fee_total), net_edge, f"{expected_ev:.2f}"
+
     def amend_order(
         self,
         order_id: str,
@@ -1058,8 +1163,12 @@ class KalshiClient:
         contracts_dec = Decimal(str(new_contracts))
         if price <= Decimal("0.00") or price >= Decimal("1.00"):
             return {"ok": False, "error": "Price must be between $0.01 and $0.99"}
-        if contracts_dec <= Decimal(0):
-            return {"ok": False, "error": "Contracts must be greater than 0"}
+        contracts_quant = contracts_dec.quantize(Decimal("0.01"))
+        if contracts_quant < Decimal("0.01") or contracts_dec != contracts_quant:
+            return {
+                "ok": False,
+                "error": "Contracts must be at least 0.01 (max 2 decimals)",
+            }
 
         norm_outcome = outcome_side.strip().upper() or "YES"
         norm_action = action.strip().upper()
@@ -1067,20 +1176,24 @@ class KalshiClient:
             norm_action = "SELL" if (side == "ask" and norm_outcome == "YES") else "BUY"
         is_buy = norm_action == "BUY"
 
-        cost = (price * contracts_dec).quantize(Decimal("0.01"))
+        cost = (price * contracts_quant).quantize(Decimal("0.01"))
         if is_buy and cost > MAX_ORDER_DOLLARS:
             return {
                 "ok": False,
                 "error": f"Amended buy order ${cost} exceeds ${MAX_ORDER_DOLLARS} cap",
             }
 
+        snap_frac = bool(db.get_kalshi_quote(ticker).get("fractional_enabled"))
+        is_frac_qty = contracts_quant != contracts_quant.to_integral_value()
+        use_subcent = bool(SUBCENT_FEES) and bool(ALLOW_FRACTIONAL_CONTRACTS) and (
+            is_frac_qty or snap_frac
+        )
+        contracts_out: int | float = (
+            int(contracts_quant) if not is_frac_qty else float(contracts_quant)
+        )
+
         with self._order_lock:
             if TRADING_MODE == "paper":
-                if contracts_dec != contracts_dec.to_integral_value():
-                    return {
-                        "ok": False,
-                        "error": "Paper contracts must be a whole number",
-                    }
                 try:
                     paper_order_id = int(order_id)
                 except ValueError:
@@ -1104,14 +1217,28 @@ class KalshiClient:
                         "error": f"Cash would drop below ${MIN_CASH_RESERVE_DOLLARS} reserve",
                     }
 
+                new_fee, new_net_edge, new_ev = self._amended_entry_metrics(
+                    float(existing["fair_prob_at_bet"]),
+                    str(existing["strategy"] or "maker_1c_2pct"),
+                    str(existing["order_style"] or "maker"),
+                    price,
+                    contracts_quant,
+                    subcent=use_subcent,
+                )
                 db.amend_paper_order(
-                    paper_order_id, f"{price:.2f}", int(contracts_dec), f"{cost:.2f}"
+                    paper_order_id,
+                    f"{price:.2f}",
+                    contracts_quant,
+                    f"{cost:.2f}",
+                    fee_dollars=new_fee,
+                    net_edge=new_net_edge,
+                    expected_ev_dollars=new_ev,
                 )
                 return {
                     "ok": True,
                     "order_id": order_id,
                     "price": f"{price:.2f}",
-                    "contracts": int(contracts_dec),
+                    "contracts": contracts_out,
                 }
 
             if is_buy:
@@ -1161,7 +1288,7 @@ class KalshiClient:
                 "ticker": ticker,
                 "side": book_side,
                 "price": f"{book_price:.4f}",
-                "count": f"{contracts_dec:.2f}",
+                "count": f"{contracts_quant:.2f}",
             }
             if client_order_id:
                 body["client_order_id"] = client_order_id
@@ -1193,14 +1320,34 @@ class KalshiClient:
                     return {"ok": False, "error": str(retry_exc)}
                 self.invalidate_balance_cache()
 
+            prod_fee: str | None = None
+            prod_net_edge: float | None = None
+            prod_ev: str | None = None
+            local_row = db.get_order_by_kalshi_id(order_id) if is_buy else None
+            if local_row is not None and local_row["fair_prob_at_bet"] is not None:
+                prod_fee, prod_net_edge, prod_ev = self._amended_entry_metrics(
+                    float(local_row["fair_prob_at_bet"]),
+                    str(local_row["strategy"] or "taker_3pct"),
+                    str(local_row["order_style"] or "taker"),
+                    price,
+                    contracts_quant,
+                    subcent=use_subcent,
+                )
+
             db.update_order_amended(
-                order_id, f"{price:.2f}", int(contracts_dec), f"{cost:.2f}"
+                order_id,
+                f"{price:.2f}",
+                contracts_quant,
+                f"{cost:.2f}",
+                fee_dollars=prod_fee,
+                net_edge=prod_net_edge,
+                expected_ev_dollars=prod_ev,
             )
             return {
                 "ok": True,
                 "order_id": order_id,
                 "price": f"{price:.2f}",
-                "contracts": f"{contracts_dec:g}",
+                "contracts": format_contracts(contracts_quant),
             }
 
     def cancel_order(self, order_id: str, ticker: str) -> dict[str, Any]:
@@ -1237,6 +1384,10 @@ class KalshiClient:
         min_net_edge: float | None = None,
         prefer_maker: bool | None = None,
         maker_offset: Decimal | None = None,
+        *,
+        contracts: Decimal | None = None,
+        skip_edge_lookup: bool = False,
+        edge_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         norm_side = side.strip().upper()
         if norm_side not in ("YES", "NO"):
@@ -1260,19 +1411,35 @@ class KalshiClient:
                     "error": f"Stake ${max_cost_dec} exceeds ${MAX_ORDER_DOLLARS} cap",
                 }
 
-            edge_row = db.get_edge(ticker, side=norm_side)
-            if fair_prob is None:
-                if edge_row is None:
+            contracts_req: Decimal | None = None
+            if contracts is not None:
+                raw_req = Decimal(str(contracts))
+                contracts_req = raw_req.quantize(Decimal("0.01"))
+                if contracts_req < Decimal("0.01") or raw_req != contracts_req:
                     return {
                         "ok": False,
-                        "error": f"No scanned edge found for {ticker} ({norm_side})",
+                        "error": "Contracts must be at least 0.01 (max 2 decimals)",
                     }
+
+            edge_row = None if skip_edge_lookup else db.get_edge(ticker, side=norm_side)
+            if fair_prob is None:
+                if edge_row is None:
+                    err_msg = (
+                        f"Explicit fair_prob required for {ticker} ({norm_side})"
+                        if skip_edge_lookup
+                        else f"No scanned edge found for {ticker} ({norm_side})"
+                    )
+                    return {"ok": False, "error": err_msg}
                 fair_prob = float(edge_row["fair_prob"])
 
-            if edge_row is not None and edge_row["commence_time"]:
+            meta_dict = edge_meta or {}
+            commence_raw = meta_dict.get("commence_time") or (
+                edge_row["commence_time"] if edge_row is not None else None
+            )
+            if commence_raw:
                 try:
                     commence_dt = datetime.fromisoformat(
-                        str(edge_row["commence_time"]).replace("Z", "+00:00")
+                        str(commence_raw).replace("Z", "+00:00")
                     )
                     if commence_dt <= datetime.now(UTC):
                         return {
@@ -1327,24 +1494,59 @@ class KalshiClient:
                 price = side_ask
                 order_style = "taker"
 
-            contracts = int(
-                (max_cost_dec / price).to_integral_value(rounding=ROUND_DOWN)
+            is_fractional = bool(ALLOW_FRACTIONAL_CONTRACTS) and bool(
+                live_quote.get("fractional_enabled")
             )
-            if contracts < 1:
-                return {
-                    "ok": False,
-                    "error": f"${max_cost_dec} can't buy 1 {norm_side} contract at ${price}",
-                }
+            use_subcent = bool(SUBCENT_FEES) and is_fractional
 
-            cost = (Decimal(contracts) * price).quantize(Decimal("0.01"))
+            if contracts_req is not None:
+                if (
+                    not is_fractional
+                    and contracts_req != contracts_req.to_integral_value()
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"Fractional contracts not enabled on {ticker}; use whole contracts",
+                    }
+                contracts_dec = contracts_req
+            elif is_fractional:
+                contracts_dec = (max_cost_dec / price).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
+                )
+                if contracts_dec < Decimal("0.01"):
+                    return {
+                        "ok": False,
+                        "error": f"${max_cost_dec} can't buy 0.01 {norm_side} contract at ${price}",
+                    }
+            else:
+                contracts_dec = (max_cost_dec / price).to_integral_value(
+                    rounding=ROUND_DOWN
+                )
+                if contracts_dec < Decimal("1"):
+                    return {
+                        "ok": False,
+                        "error": f"${max_cost_dec} can't buy 1 {norm_side} contract at ${price}",
+                    }
+
+            cost = (contracts_dec * price).quantize(Decimal("0.01"))
+            if cost < Decimal("0.01"):
+                return {"ok": False, "error": "Order cost must be at least $0.01"}
             if cost > MAX_ORDER_DOLLARS:
                 return {
                     "ok": False,
                     "error": f"Order ${cost} exceeds ${MAX_ORDER_DOLLARS} cap",
                 }
+            if cost > max_cost_dec:
+                return {
+                    "ok": False,
+                    "error": f"Order ${cost} exceeds ${max_cost_dec} stake limit",
+                }
 
-            fee_total = exact_kalshi_fee_dollars(price, contracts, eff_fee_coeff)
-            eff_fee_per_contract = float(fee_total) / contracts
+            fee_total = exact_kalshi_fee_dollars(
+                price, contracts_dec, eff_fee_coeff, subcent=use_subcent
+            )
+            fee_str = format_fee_dollars(fee_total)
+            eff_fee_per_contract = float(fee_total) / float(contracts_dec)
             net_edge = float(fair_prob) - float(price) - eff_fee_per_contract
             if net_edge < eff_min_net_edge:
                 return {
@@ -1405,41 +1607,87 @@ class KalshiClient:
                     (qty for ask_p, qty in asks_all if ask_p <= price),
                     Decimal("0"),
                 )
-                if avail_qty < Decimal(contracts):
+                if avail_qty < contracts_dec:
                     return {
                         "ok": False,
                         "error": (
                             f"Insufficient {norm_side} ask depth at <= ${price} on {ticker}: "
-                            f"{avail_qty:g} available vs {contracts} requested"
+                            f"{avail_qty:g} available vs {format_contracts(contracts_dec)} requested"
                         ),
                     }
+
+            edge_sport = str(
+                meta_dict.get("sport")
+                or (edge_row["sport"] if edge_row is not None else "")
+                or ""
+            )
+            edge_market_type = str(
+                meta_dict.get("market_type")
+                or (edge_row["market_type"] if edge_row is not None else "")
+                or ""
+            )
+            edge_matchup = str(
+                meta_dict.get("matchup")
+                or (edge_row["matchup"] if edge_row is not None else "")
+                or ""
+            )
+            edge_commence_time = meta_dict.get("commence_time") or (
+                edge_row["commence_time"] if edge_row is not None else None
+            )
+            edge_team = str(
+                meta_dict.get("team")
+                or (edge_row["team"] if edge_row is not None else "")
+                or ""
+            )
+            edge_source = str(
+                meta_dict.get("book_source")
+                or (edge_row["book_source"] if edge_row is not None else "")
+                or ""
+            )
+            expected_ev = (
+                contracts_dec * (Decimal(str(fair_prob)) - price) - fee_total
+            ).quantize(Decimal("0.01"))
+            contracts_out: int | float = (
+                int(contracts_dec)
+                if contracts_dec == contracts_dec.to_integral_value()
+                else float(contracts_dec)
+            )
 
             if TRADING_MODE == "paper":
                 is_taker = not eff_prefer_maker
                 paper_status = "filled" if is_taker else "resting"
-                paper_fee = f"{fee_total:.2f}"
                 paper_id = db.record_paper_order(
                     ticker=ticker,
                     strategy=strat.name,
                     order_style=order_style,
                     side=norm_side.lower(),
                     price=f"{price:.2f}",
-                    contracts=contracts,
+                    contracts=contracts_dec,
                     cost=f"{cost:.2f}",
                     fair_prob=fair_prob,
                     status=paper_status,
-                    fee_dollars=paper_fee,
+                    fee_dollars=fee_str,
+                    sport=edge_sport,
+                    market_type=edge_market_type,
+                    matchup=edge_matchup,
+                    commence_time=edge_commence_time,
+                    team=edge_team,
+                    book_source=edge_source,
+                    kalshi_ask=float(side_ask),
+                    net_edge=round(net_edge, 6),
+                    expected_ev_dollars=f"{expected_ev:.2f}",
                 )
-                db.set_edge_status(ticker, "placed", side=norm_side)
+                if not skip_edge_lookup:
+                    db.set_edge_status(ticker, "placed", side=norm_side)
                 return {
                     "ok": True,
                     "mode": "paper",
                     "side": norm_side,
                     "style": order_style,
                     "status": paper_status,
-                    "fee": paper_fee,
+                    "fee": fee_str,
                     "price": f"{price:.2f}",
-                    "contracts": contracts,
+                    "contracts": contracts_out,
                     "cost": f"{cost:.2f}",
                     "order_id": f"PAPER-{paper_id}",
                 }
@@ -1454,7 +1702,7 @@ class KalshiClient:
             payload: dict[str, Any] = {
                 "ticker": ticker,
                 "side": book_side,
-                "count": f"{contracts:.2f}",
+                "count": f"{contracts_dec:.2f}",
                 "price": f"{book_price:.4f}",
                 "time_in_force": "good_till_canceled",
                 "self_trade_prevention_type": "taker_at_cross",
@@ -1476,25 +1724,148 @@ class KalshiClient:
                 env="prod",
                 side=norm_side.lower(),
                 price=f"{price:.2f}",
-                contracts=contracts,
+                contracts=contracts_dec,
                 cost=f"{cost:.2f}",
                 fair_prob=fair_prob,
                 order_id=order_id,
                 strategy=strat.name,
                 order_style=order_style,
-                fee_dollars=f"{fee_total:.2f}",
+                fee_dollars=fee_str,
+                sport=edge_sport,
+                market_type=edge_market_type,
+                matchup=edge_matchup,
+                commence_time=edge_commence_time,
+                team=edge_team,
+                book_source=edge_source,
+                kalshi_ask=float(side_ask),
+                net_edge=round(net_edge, 6),
+                expected_ev_dollars=f"{expected_ev:.2f}",
             )
-            db.set_edge_status(ticker, "placed", side=norm_side)
+            if not skip_edge_lookup:
+                db.set_edge_status(ticker, "placed", side=norm_side)
             return {
                 "ok": True,
                 "mode": "prod",
                 "side": norm_side,
                 "style": order_style,
                 "price": f"{price:.2f}",
-                "contracts": contracts,
+                "contracts": contracts_out,
                 "cost": f"{cost:.2f}",
                 "order_id": order_id,
             }
+
+    def place_pair_leg_order(
+        self,
+        pair_key: str,
+        leg_num: int,
+        max_cost: Decimal | None = None,
+        strategy_name: str = "maker_1c_2pct",
+        *,
+        contracts: Decimal | None = None,
+        min_pair_ev: float = 0.0,
+    ) -> dict[str, Any]:
+        """Place one leg of a cross-market pair with full live quote & portfolio guardrails."""
+        if leg_num not in (1, 2):
+            return {"ok": False, "error": f"Invalid pair leg number: {leg_num}"}
+
+        pair = db.get_pair(pair_key)
+        if pair is None:
+            return {"ok": False, "error": f"Pair opportunity not found: {pair_key}"}
+
+        leg1_ticker = str(pair["leg1_ticker"])
+        leg2_ticker = str(pair["leg2_ticker"])
+        if leg1_ticker == leg2_ticker:
+            return {"ok": False, "error": "Pair legs must use two distinct tickers"}
+
+        if leg_num == 1:
+            ticker = leg1_ticker
+            side = str(pair["leg1_side"]).upper()
+            label = str(pair["leg1_label"])
+            other_ask = float(pair["leg2_ask"])
+            other_maker_price = float(pair["leg2_maker_price"])
+            other_fractional = bool(pair["leg2_fractional"])
+        else:
+            ticker = leg2_ticker
+            side = str(pair["leg2_side"]).upper()
+            label = str(pair["leg2_label"])
+            other_ask = float(pair["leg1_ask"])
+            other_maker_price = float(pair["leg1_maker_price"])
+            other_fractional = bool(pair["leg1_fractional"])
+
+        if max_cost is None and contracts is None:
+            return {
+                "ok": False,
+                "error": "Specify contracts or max_cost for pair leg order",
+            }
+        eff_max_cost = (
+            Decimal(str(max_cost)).quantize(Decimal("0.01"))
+            if max_cost is not None
+            else MAX_ORDER_DOLLARS
+        )
+
+        strat = STRATEGIES.get(strategy_name, STRATEGIES["maker_1c_2pct"])
+        is_maker = strat.prefer_maker
+        other_price = Decimal(f"{float(other_maker_price if is_maker else other_ask):.2f}")
+        other_subcent = (
+            bool(SUBCENT_FEES)
+            and bool(ALLOW_FRACTIONAL_CONTRACTS)
+            and bool(other_fractional)
+        )
+        fee_coeff = strat.maker_fee_rate if is_maker else strat.taker_fee_coeff
+        ref_qty = (
+            Decimal(str(contracts))
+            if (contracts is not None and Decimal(str(contracts)) > Decimal("0"))
+            else Decimal("1")
+        )
+        other_fee_per_ct = float(
+            exact_kalshi_fee_dollars(
+                other_price, ref_qty, coeff=fee_coeff, subcent=other_subcent
+            )
+        ) / float(ref_qty)
+        pair_fair_prob = (
+            1.0
+            + float(pair["middle_prior_prob"] or 0.0)
+            - float(other_price)
+            - other_fee_per_ct
+        )
+        clamped_fair = round(min(0.999, max(0.0001, pair_fair_prob)), 6)
+
+        mtype = "SPREAD" if "SPREAD" in ticker.upper() else "ML"
+        res = self.place_guarded_order(
+            ticker=ticker,
+            max_cost=eff_max_cost,
+            strategy_name=strategy_name,
+            side=side,
+            fair_prob=clamped_fair,
+            min_net_edge=min_pair_ev,
+            contracts=contracts,
+            skip_edge_lookup=True,
+            edge_meta={
+                "sport": str(pair["sport"]),
+                "market_type": mtype,
+                "matchup": str(pair["matchup"]),
+                "commence_time": str(pair["commence_time"]),
+                "team": label,
+                "book_source": f"pair:{pair['pair_type']}",
+            },
+        )
+        if not res["ok"]:
+            return res
+
+        active = db.get_active_ticker_contracts(
+            TRADING_MODE, [leg1_ticker, leg2_ticker]
+        )
+        both_placed = (leg1_ticker in active) and (leg2_ticker in active)
+        if both_placed:
+            db.set_pair_status(pair_key, "placed")
+
+        res["ticker"] = ticker
+        res["pair_key"] = pair_key
+        res["leg_num"] = leg_num
+        res["other_leg_num"] = 2 if leg_num == 1 else 1
+        res["matched_contracts"] = format_contracts(res["contracts"])
+        res["both_legs_placed"] = both_placed
+        return res
 
     def place_guarded_yes_order(
         self,

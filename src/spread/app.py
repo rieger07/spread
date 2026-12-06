@@ -3,7 +3,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import spread.kalshi as kalshi_mod
-from spread import analytics, db, paper
+from spread import analytics, db, pairs, paper
 from spread.alerts import alert_manager
 from spread.config import configure_logging, settings
 from spread.kalshi import (
@@ -38,6 +38,8 @@ from spread.security import (
 from spread.strategy import (
     STRATEGIES,
     compute_kelly_sizing,
+    format_contracts,
+    format_fee_dollars,
     format_kelly_label,
     kalshi_fee_per_contract,
 )
@@ -81,6 +83,21 @@ ALL_MARKETS = ["ML", "SPREAD", "TOTAL"]
 VALID_TABS = {"leads", "positions", "orders", "history"}
 VALID_SORTS = {"date_edge", "edge", "date"}
 VALID_EDGE_VIEWS = {"open", "dismissed"}
+VALID_LEAD_MODES = {"directional", "pairs"}
+VALID_PAIR_VIEWS = {"open", "dismissed"}
+VALID_PAIR_FILTERS = {
+    "all",
+    "strict_taker",
+    "strict_arb",
+    "middles",
+    "ml_parity",
+    "positive_ev",
+}
+VALID_PAIR_SORTS = {"ev", "date_ev", "date", "taker"}
+VALID_PAIR_MAX_HOURS = {"", "24", "48", "168"}
+VALID_HISTORY_SECTIONS = {"overview", "diagnostics", "monthly", "journal"}
+VALID_DATE_RANGES = {"30d", "90d", "ytd", "1y", "all"}
+VALID_HISTORY_MODES = {"prod", "paper", "combined"}
 LOCAL_TZ = ZoneInfo("America/New_York")
 
 
@@ -191,10 +208,18 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
 
         maker_strat = STRATEGIES["maker_1c_2pct"]
         taker_strat = STRATEGIES["taker_3pct"]
+        snap_frac = snap.get("fractional_enabled")
+        is_fractional = bool(kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS) and bool(
+            snap_frac if snap_frac is not None else item.get("fractional_enabled")
+        )
+        use_subcent = bool(kalshi_mod.SUBCENT_FEES) and is_fractional
+        item["fractional_enabled"] = is_fractional
+
         maker_fee = kalshi_fee_per_contract(
             float(maker_price_dec),
             reference_stake=kalshi_mod.MAX_ORDER_DOLLARS,
             coeff=maker_strat.maker_fee_rate,
+            subcent=use_subcent,
         )
         maker_net_edge = float(item["fair_prob"]) - float(maker_price_dec) - maker_fee
         item["maker_price"] = float(maker_price_dec)
@@ -211,6 +236,8 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
                 max_order=sizing["max_order"],
                 remaining_daily=sizing["remaining_daily"],
                 deployable_cash=sizing["deployable_cash"],
+                allow_fractional=is_fractional,
+                subcent_fees=use_subcent,
             )
             t_kelly = compute_kelly_sizing(
                 fair_prob=float(item["fair_prob"]),
@@ -221,20 +248,35 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
                 max_order=sizing["max_order"],
                 remaining_daily=sizing["remaining_daily"],
                 deployable_cash=sizing["deployable_cash"],
+                allow_fractional=is_fractional,
+                subcent_fees=use_subcent,
             )
             item["maker_kelly_stake"] = f"{m_kelly['stake_dollars']:.2f}"
-            item["maker_kelly_label"] = format_kelly_label(m_kelly, maker_price_dec)
-            item["maker_kelly_contracts"] = m_kelly["contracts"]
+            item["maker_kelly_label"] = format_kelly_label(
+                m_kelly, maker_price_dec, allow_fractional=is_fractional
+            )
+            item["maker_kelly_contracts"] = (
+                format_contracts(m_kelly["contracts"])
+                if Decimal(str(m_kelly["contracts"])) > Decimal("0")
+                else ""
+            )
             item["maker_kelly_ev"] = f"{m_kelly['expected_ev_dollars']:+.2f}"
             item["maker_kelly_pct"] = m_kelly["kelly_pct"]
             item["taker_kelly_stake"] = f"{t_kelly['stake_dollars']:.2f}"
-            item["taker_kelly_label"] = format_kelly_label(t_kelly, taker_price_dec)
-            item["taker_kelly_contracts"] = t_kelly["contracts"]
+            item["taker_kelly_label"] = format_kelly_label(
+                t_kelly, taker_price_dec, allow_fractional=is_fractional
+            )
+            item["taker_kelly_contracts"] = (
+                format_contracts(t_kelly["contracts"])
+                if Decimal(str(t_kelly["contracts"])) > Decimal("0")
+                else ""
+            )
             item["taker_kelly_ev"] = f"{t_kelly['expected_ev_dollars']:+.2f}"
             item["taker_kelly_pct"] = t_kelly["kelly_pct"]
             item["default_stake"] = (
                 f"{m_kelly['stake_dollars']:.2f}"
-                if m_kelly["contracts"] >= 1 and m_kelly["stake_dollars"] > Decimal("0.00")
+                if Decimal(str(m_kelly["contracts"])) > Decimal("0")
+                and m_kelly["stake_dollars"] > Decimal("0.00")
                 else "1.00"
             )
         else:
@@ -253,13 +295,18 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
 
         formatted.append(item)
 
+    def _rank_edge(x: dict[str, Any]) -> float:
+        return float(
+            x["maker_net_edge"] if x.get("maker_net_edge") is not None else x["net_edge"]
+        )
+
     if sort_mode == "edge":
-        formatted.sort(key=lambda x: (-float(x["net_edge"]), x["_dt_utc"]))
+        formatted.sort(key=lambda x: (-_rank_edge(x), x["_dt_utc"]))
     elif sort_mode == "date":
-        formatted.sort(key=lambda x: (x["_dt_utc"], -float(x["net_edge"])))
+        formatted.sort(key=lambda x: (x["_dt_utc"], -_rank_edge(x)))
     else:
         formatted.sort(
-            key=lambda x: (x["_local_date"], -float(x["net_edge"]), x["_dt_utc"])
+            key=lambda x: (x["_local_date"], -_rank_edge(x), x["_dt_utc"])
         )
 
     for item in formatted:
@@ -296,9 +343,290 @@ def _edge_live_payload(e: dict[str, Any]) -> dict[str, Any]:
         "taker_kelly_label": str(e.get("taker_kelly_label") or ""),
         "maker_ev": str(e.get("maker_kelly_ev") or ""),
         "taker_ev": str(e.get("taker_kelly_ev") or ""),
+        "maker_contracts": str(e.get("maker_kelly_contracts") or ""),
+        "taker_contracts": str(e.get("taker_kelly_contracts") or ""),
+        "fractional": bool(e.get("fractional_enabled")),
         "event_rel": str(e.get("event_rel_display") or ""),
         "book_source": str(e.get("book_source") or ""),
     }
+
+
+def _format_signed_subcent(val: float) -> str:
+    d = Decimal(str(val or 0)).quantize(Decimal("0.0001"))
+    sign = "+" if d >= Decimal("0") else "-"
+    return f"{sign}${format_fee_dollars(abs(d))}"
+
+
+def _parse_pair_max_hours(raw: str) -> tuple[str, int | None]:
+    cleaned = str(raw or "").strip()
+    if cleaned and cleaned in VALID_PAIR_MAX_HOURS:
+        return cleaned, int(cleaned)
+    return "", None
+
+
+def _normalize_pair_sport(raw: str) -> str:
+    cleaned = str(raw or "").strip().upper()
+    valid = {label for _, label in ALL_SPORTS}
+    return cleaned if cleaned in valid else ""
+
+
+def _format_pairs(
+    rows: list[Any],
+    *,
+    pair_filter: str = "all",
+    pair_max_hours: int | None = None,
+    pair_sport: str = "",
+    pair_sort: str = "ev",
+) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    active_filter = pair_filter if pair_filter in VALID_PAIR_FILTERS else "all"
+    active_sport = _normalize_pair_sport(pair_sport)
+    active_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
+    now = datetime.now(UTC)
+    raw_items = [dict(r) for r in rows]
+    all_tickers: list[str] = []
+    for item in raw_items:
+        all_tickers.append(str(item["leg1_ticker"]))
+        all_tickers.append(str(item["leg2_ticker"]))
+    active_qty_map = db.get_active_ticker_contracts(kalshi_mod.TRADING_MODE, all_tickers)
+
+    formatted: list[dict[str, Any]] = []
+    for item in raw_items:
+        item["card_dom_id"] = re.sub(
+            r"[^A-Za-z0-9_-]", "_", str(item["pair_key"])
+        )
+        item["leg1_url"] = build_kalshi_market_url(str(item["leg1_ticker"]))
+        item["leg2_url"] = build_kalshi_market_url(str(item["leg2_ticker"]))
+
+        dt_utc = datetime.fromisoformat(
+            str(item["commence_time"]).replace("Z", "+00:00")
+        )
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=UTC)
+        dt_local = dt_utc.astimezone(LOCAL_TZ)
+        delta = dt_utc - now
+        hours_to_start = delta.total_seconds() / 3600.0
+        days = max(0, delta.days)
+        hours = max(0, delta.seconds // 3600)
+        rel = f"in {days}d" if days >= 1 else f"in {hours}h"
+        item["event_date_display"] = dt_local.strftime("%a, %b %-d · %-I:%M %p %Z")
+        item["event_rel_display"] = rel
+        item["is_long_lockup"] = delta > timedelta(days=7)
+
+        item["is_strict_arb"] = bool(item.get("is_strict_arb"))
+        item["is_strict_maker_arb"] = bool(item.get("is_strict_maker_arb"))
+        item["is_strict_taker_arb"] = bool(item.get("is_strict_taker_arb"))
+
+        ptype = str(item.get("pair_type") or "")
+        if active_sport and str(item.get("sport") or "").upper() != active_sport:
+            continue
+        if pair_max_hours is not None and hours_to_start > float(pair_max_hours):
+            continue
+        if active_filter == "strict_taker" and not item["is_strict_taker_arb"]:
+            continue
+        if active_filter == "strict_arb" and not item["is_strict_arb"]:
+            continue
+        if active_filter == "middles" and ptype not in (
+            "ml_spread_middle",
+            "spread_ladder_middle",
+        ):
+            continue
+        if active_filter == "ml_parity" and ptype != "ml_parity":
+            continue
+        if active_filter == "positive_ev" and not (
+            float(item["maker_middle_ev"]) > 0.0
+            or float(item["taker_middle_ev"]) > 0.0
+        ):
+            continue
+
+        mlabel_low = str(item.get("middle_label") or "").lower()
+        if ptype == "ml_parity":
+            item["pair_type_badge"] = "ML Parity"
+        elif ptype == "ml_spread_middle":
+            item["pair_type_badge"] = "1-Pt Middle"
+        elif "key #" in mlabel_low or "key margin" in mlabel_low:
+            item["pair_type_badge"] = "Key # Middle"
+        else:
+            item["pair_type_badge"] = "Spread Middle"
+
+        item["maker_total_cost_display"] = f"${float(item['maker_total_cost']):.2f}"
+        item["maker_total_fee_display"] = (
+            f"${format_fee_dollars(Decimal(str(item['maker_total_fee'])))}"
+        )
+        item["maker_floor_pnl_display"] = _format_signed_subcent(
+            float(item["maker_floor_pnl"])
+        )
+        item["maker_middle_ev_display"] = _format_signed_subcent(
+            float(item["maker_middle_ev"])
+        )
+        item["taker_total_cost_display"] = f"${float(item['taker_total_cost']):.2f}"
+        item["taker_total_fee_display"] = (
+            f"${format_fee_dollars(Decimal(str(item['taker_total_fee'])))}"
+        )
+        item["taker_floor_pnl_display"] = _format_signed_subcent(
+            float(item["taker_floor_pnl"])
+        )
+        item["taker_middle_ev_display"] = _format_signed_subcent(
+            float(item["taker_middle_ev"])
+        )
+        prior_prob = float(item.get("middle_prior_prob") or 0.0)
+        item["middle_prior_display"] = (
+            f"{prior_prob * 100.0:.1f}%" if prior_prob > 0.0 else "—"
+        )
+
+        q1_active = active_qty_map.get(str(item["leg1_ticker"]))
+        q2_active = active_qty_map.get(str(item["leg2_ticker"]))
+        item["leg1_active_qty"] = (
+            format_contracts(q1_active) if q1_active is not None else ""
+        )
+        item["leg2_active_qty"] = (
+            format_contracts(q2_active) if q2_active is not None else ""
+        )
+
+        leg1_frac = bool(
+            kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS and item.get("leg1_fractional")
+        )
+        leg2_frac = bool(
+            kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS and item.get("leg2_fractional")
+        )
+        item["leg1_fractional"] = leg1_frac
+        item["leg2_fractional"] = leg2_frac
+        item["both_fractional"] = bool(leg1_frac and leg2_frac)
+        item["leg1_step"] = "0.01" if leg1_frac else "1"
+        item["leg2_step"] = "0.01" if leg2_frac else "1"
+
+        if q1_active is not None and q2_active is None:
+            default_qty_dec = q1_active
+        elif q2_active is not None and q1_active is None:
+            default_qty_dec = q2_active
+        else:
+            max_leg_price = max(
+                Decimal(str(item["leg1_maker_price"])),
+                Decimal(str(item["leg2_maker_price"])),
+                Decimal("0.01"),
+            )
+            whole_cap = (
+                kalshi_mod.MAX_ORDER_DOLLARS / max_leg_price
+            ).to_integral_value(rounding=ROUND_DOWN)
+            if whole_cap >= Decimal("1"):
+                default_qty_dec = min(Decimal("5"), whole_cap)
+            elif item["both_fractional"]:
+                default_qty_dec = max(
+                    Decimal("0.01"),
+                    (kalshi_mod.MAX_ORDER_DOLLARS / max_leg_price).quantize(
+                        Decimal("0.01"), rounding=ROUND_DOWN
+                    ),
+                )
+            else:
+                default_qty_dec = Decimal("1")
+        item["default_qty"] = format_contracts(default_qty_dec)
+        item["_dt_utc"] = dt_utc
+        item["_local_date"] = dt_local.date()
+        formatted.append(item)
+
+    if active_sort == "date_ev":
+        formatted.sort(
+            key=lambda x: (
+                x["_local_date"],
+                -int(x["is_strict_taker_arb"]),
+                -float(x["maker_middle_ev"]),
+                x["_dt_utc"],
+            )
+        )
+    elif active_sort == "date":
+        formatted.sort(
+            key=lambda x: (x["_dt_utc"], -float(x["maker_middle_ev"]))
+        )
+    elif active_sort == "taker":
+        formatted.sort(
+            key=lambda x: (
+                -int(x["is_strict_taker_arb"]),
+                -float(x["taker_middle_ev"]),
+                -float(x["taker_floor_pnl"]),
+                x["_dt_utc"],
+            )
+        )
+    else:
+        formatted.sort(
+            key=lambda x: (
+                -int(x["is_strict_taker_arb"]),
+                -int(x["is_strict_maker_arb"]),
+                -float(x["maker_middle_ev"]),
+                x["_dt_utc"],
+            )
+        )
+
+    for item in formatted:
+        item.pop("_dt_utc", None)
+        item.pop("_local_date", None)
+    return formatted
+
+
+def _pairs_context(
+    *,
+    pair_view: str = "open",
+    pair_filter: str = "all",
+    pair_max_hours: str = "",
+    pair_sport: str = "",
+    pair_sort: str = "ev",
+) -> dict[str, Any]:
+    active_pair_view = pair_view if pair_view in VALID_PAIR_VIEWS else "open"
+    active_filter = pair_filter if pair_filter in VALID_PAIR_FILTERS else "all"
+    max_hours_str, max_hours_int = _parse_pair_max_hours(pair_max_hours)
+    active_sport = _normalize_pair_sport(pair_sport)
+    active_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
+
+    raw_rows = db.get_open_pairs(status=active_pair_view)
+    formatted = _format_pairs(
+        raw_rows,
+        pair_filter=active_filter,
+        pair_max_hours=max_hours_int,
+        pair_sport=active_sport,
+        pair_sort=active_sort,
+    )
+    return {
+        "pairs": formatted,
+        "pair_view": active_pair_view,
+        "pair_filter": active_filter,
+        "pair_max_hours": max_hours_str,
+        "pair_sport": active_sport,
+        "pair_sort": active_sort,
+        "pair_sport_options": [label for _, label in ALL_SPORTS],
+        "pairs_total_count": len(raw_rows),
+        "pairs_shown_count": len(formatted),
+        "pairs_dismissed_count": db.count_active_dismissed_pairs(),
+        "pairs_open_count": (
+            len(raw_rows)
+            if active_pair_view == "open"
+            else len(db.get_open_pairs(status="open"))
+        ),
+        "pair_filters_active": bool(
+            active_filter != "all" or max_hours_str or active_sport
+        ),
+    }
+
+
+def _format_local_ts(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(LOCAL_TZ).strftime("%b %-d, %-I:%M %p")
+
+
+def _strategy_display_label(strategy_key: str, order_style: str) -> str:
+    if strategy_key == "maker_1c_2pct":
+        return "Maker (-1¢)"
+    if strategy_key == "taker_3pct":
+        return "Taker"
+    if strategy_key in STRATEGIES:
+        return STRATEGIES[strategy_key].label
+    return order_style.capitalize() if order_style else strategy_key
 
 
 def _history_context(
@@ -307,59 +635,155 @@ def _history_context(
     market_type: str = "",
     strategy: str = "",
     status: str = "",
+    source: str = "",
+    section: str = "overview",
+    date_range: str = "all",
+    history_mode: str = "",
     flash: str | None = None,
     flash_ok: bool = True,
 ) -> dict[str, Any]:
-    mode = kalshi_mod.TRADING_MODE
-    analytics_data = db.get_performance_analytics(mode)
-    equity_svg = analytics.render_equity_svg(analytics_data["equity_curve"])
+    active_trading_mode = kalshi_mod.TRADING_MODE
+    eff_mode = (
+        history_mode.strip().lower()
+        if history_mode and history_mode.strip().lower() in VALID_HISTORY_MODES
+        else active_trading_mode
+    )
+    eff_section = (
+        section.strip().lower()
+        if section and section.strip().lower() in VALID_HISTORY_SECTIONS
+        else "overview"
+    )
+    eff_range = (
+        date_range.strip().lower()
+        if date_range and date_range.strip().lower() in VALID_DATE_RANGES
+        else "all"
+    )
+    analytics_data = db.get_performance_analytics(eff_mode, date_range=eff_range)
+    proof = analytics.get_proof_diagnostics(
+        eff_mode,
+        date_range=eff_range,
+        kelly_fraction=float(kalshi_mod.KELLY_FRACTION),
+    )
+    equity_svg = analytics.render_equity_svg(
+        proof["equity_series"] or analytics_data["equity_curve"]
+    )
+    drawdown_svg = analytics.render_drawdown_svg(proof["equity_series"])
+    rolling_clv_svg = analytics.render_rolling_clv_svg(proof["rolling_clv_series"])
+    calibration_svg = analytics.render_calibration_svg(proof["calibration_buckets"])
+    monthly_bars_svg = analytics.render_monthly_bars_svg(proof["monthly_ledger"])
     trades = db.get_trade_history(
-        mode,
+        eff_mode,
         sport=sport,
         market_type=market_type,
         strategy=strategy,
         status=status,
+        source=source,
+        date_range=eff_range,
     )
+    for t in trades:
+        t["kalshi_url"] = build_kalshi_market_url(t["ticker"])
+        t["strategy_label"] = _strategy_display_label(t["strategy"], t["order_style"])
+        t["placed_display"] = _format_local_ts(t.get("created_at"))
+        t["commence_display"] = _format_local_ts(t.get("commence_time"))
+        t["settled_display"] = _format_local_ts(t.get("settled_at"))
+
+    source_options = ["sharp", "consensus"]
+    for g in analytics_data.get("by_source", []):
+        lbl = str(g.get("label") or "").strip()
+        if lbl and lbl not in ("sharp", "consensus", "Unknown") and lbl not in source_options:
+            source_options.append(lbl)
+
     return {
-        "mode": mode.upper(),
+        "mode": eff_mode.upper(),
+        "history_mode": eff_mode,
+        "active_trading_mode": active_trading_mode,
+        "section": eff_section,
+        "date_range": eff_range,
         "analytics": analytics_data,
+        "proof": proof,
         "equity_svg": equity_svg,
+        "drawdown_svg": drawdown_svg,
+        "rolling_clv_svg": rolling_clv_svg,
+        "calibration_svg": calibration_svg,
+        "monthly_bars_svg": monthly_bars_svg,
         "trades": trades,
         "filters": {
             "sport": sport,
             "market_type": market_type,
             "strategy": strategy,
             "status": status,
+            "source": source,
         },
         "sport_options": [label for _, label in ALL_SPORTS],
         "market_options": ALL_MARKETS,
         "strategy_options": list(STRATEGIES.keys()),
+        "source_options": source_options,
         "flash": flash,
         "flash_ok": flash_ok,
     }
 
 
 def _tab_context(
-    tab: str, sort_by: str = "date_edge", edge_view: str = "open"
+    tab: str,
+    sort_by: str = "date_edge",
+    edge_view: str = "open",
+    lead_mode: str = "directional",
+    pair_view: str = "open",
+    pair_filter: str = "all",
+    pair_max_hours: str = "",
+    pair_sport: str = "",
+    pair_sort: str = "ev",
 ) -> dict[str, Any]:
     active_tab = tab if tab in VALID_TABS else "leads"
     active_sort = sort_by if sort_by in VALID_SORTS else "date_edge"
     active_edge_view = edge_view if edge_view in VALID_EDGE_VIEWS else "open"
+    active_lead_mode = lead_mode if lead_mode in VALID_LEAD_MODES else "directional"
+    active_pair_view = pair_view if pair_view in VALID_PAIR_VIEWS else "open"
+    active_pair_filter = pair_filter if pair_filter in VALID_PAIR_FILTERS else "all"
+    max_hours_str, _ = _parse_pair_max_hours(pair_max_hours)
+    active_pair_sport = _normalize_pair_sport(pair_sport)
+    active_pair_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
     ctx: dict[str, Any] = {
         "active_tab": active_tab,
         "sort_by": active_sort,
         "edge_view": active_edge_view,
+        "lead_mode": active_lead_mode,
+        "pair_view": active_pair_view,
+        "pair_filter": active_pair_filter,
+        "pair_max_hours": max_hours_str,
+        "pair_sport": active_pair_sport,
+        "pair_sort": active_pair_sort,
+        "pair_sport_options": [label for _, label in ALL_SPORTS],
+        "pair_filters_active": bool(
+            active_pair_filter != "all" or max_hours_str or active_pair_sport
+        ),
         "dismissed_count": db.count_active_dismissed_edges(),
+        "pairs_dismissed_count": db.count_active_dismissed_pairs(),
+        "pairs_open_count": len(db.get_open_pairs(status="open")),
+        "pairs_total_count": 0,
+        "pairs_shown_count": 0,
         "max_order": f"{kalshi_mod.MAX_ORDER_DOLLARS:.2f}",
         "strategies": STRATEGIES,
         "edges": [],
+        "pairs": [],
         "positions": [],
         "orders": [],
     }
     if active_tab == "leads":
-        ctx["edges"] = _format_edges(
-            db.get_open_edges(status=active_edge_view), sort_by=active_sort
-        )
+        if active_lead_mode == "pairs":
+            ctx.update(
+                _pairs_context(
+                    pair_view=active_pair_view,
+                    pair_filter=active_pair_filter,
+                    pair_max_hours=max_hours_str,
+                    pair_sport=active_pair_sport,
+                    pair_sort=active_pair_sort,
+                )
+            )
+        else:
+            ctx["edges"] = _format_edges(
+                db.get_open_edges(status=active_edge_view), sort_by=active_sort
+            )
     elif active_tab == "positions":
         ctx["positions"] = kalshi_client.list_active_positions()
         ctx["is_paper"] = kalshi_mod.TRADING_MODE == "paper"
@@ -493,9 +917,25 @@ def dashboard(
     tab: str = Query("leads"),
     sort: str = Query("date_edge"),
     edge_view: str = Query("open"),
+    lead_mode: str = Query("directional"),
+    pair_view: str = Query("open"),
+    pair_filter: str = Query("all"),
+    pair_max_hours: str = Query(""),
+    pair_sport: str = Query(""),
+    pair_sort: str = Query("ev"),
 ):
     active_tab = tab if tab in VALID_TABS else "leads"
-    ctx = _tab_context(active_tab, sort_by=sort, edge_view=edge_view)
+    ctx = _tab_context(
+        active_tab,
+        sort_by=sort,
+        edge_view=edge_view,
+        lead_mode=lead_mode,
+        pair_view=pair_view,
+        pair_filter=pair_filter,
+        pair_max_hours=pair_max_hours,
+        pair_sport=pair_sport,
+        pair_sort=pair_sort,
+    )
     ctx.update(
         {
             "mode": kalshi_mod.TRADING_MODE.upper(),
@@ -520,11 +960,27 @@ def view_tab(
     tab: str,
     sort: str = Query("date_edge"),
     edge_view: str = Query("open"),
+    lead_mode: str = Query("directional"),
+    pair_view: str = Query("open"),
+    pair_filter: str = Query("all"),
+    pair_max_hours: str = Query(""),
+    pair_sport: str = Query(""),
+    pair_sort: str = Query("ev"),
 ):
     return templates.TemplateResponse(
         request,
         "partials/view_panel.html",
-        _tab_context(tab, sort_by=sort, edge_view=edge_view),
+        _tab_context(
+            tab,
+            sort_by=sort,
+            edge_view=edge_view,
+            lead_mode=lead_mode,
+            pair_view=pair_view,
+            pair_filter=pair_filter,
+            pair_max_hours=pair_max_hours,
+            pair_sport=pair_sport,
+            pair_sort=pair_sort,
+        ),
     )
 
 
@@ -573,7 +1029,7 @@ def run_scan(
     request: Request,
     sports: list[str] = Form(default=DEFAULT_SPORTS),
     markets: list[str] = Form(default=ALL_MARKETS),
-    min_edge_pct: float = Form(2.5),
+    min_edge_pct: float = Form(2.0),
     sort: str = Form("date_edge"),
     force: bool = Form(False),
 ):
@@ -609,12 +1065,25 @@ def run_scan(
         "partials/view_panel.html",
         {
             "active_tab": "leads",
+            "lead_mode": "directional",
+            "pair_view": "open",
+            "pair_filter": "all",
+            "pair_max_hours": "",
+            "pair_sport": "",
+            "pair_sort": "ev",
+            "pair_sport_options": [label for _, label in ALL_SPORTS],
+            "pair_filters_active": False,
+            "pairs_total_count": 0,
+            "pairs_shown_count": 0,
             "edges": _format_edges(
                 db.get_open_edges(status="open"), sort_by=active_sort
             ),
+            "pairs": [],
             "sort_by": active_sort,
             "edge_view": "open",
             "dismissed_count": db.count_active_dismissed_edges(),
+            "pairs_dismissed_count": db.count_active_dismissed_pairs(),
+            "pairs_open_count": len(db.get_open_pairs(status="open")),
             "max_order": f"{kalshi_mod.MAX_ORDER_DOLLARS:.2f}",
             "strategies": STRATEGIES,
             "positions": [],
@@ -722,6 +1191,207 @@ def place_bet(
             "order_id": res["order_id"],
         },
         headers={"HX-Trigger": "statsUpdated"},
+    )
+
+
+@app.get("/pairs", response_class=HTMLResponse)
+def pairs_partial(
+    request: Request,
+    pair_view: str = Query("open"),
+    pair_filter: str = Query("all"),
+    pair_max_hours: str = Query(""),
+    pair_sport: str = Query(""),
+    pair_sort: str = Query("ev"),
+):
+    ctx = _pairs_context(
+        pair_view=pair_view,
+        pair_filter=pair_filter,
+        pair_max_hours=pair_max_hours,
+        pair_sport=pair_sport,
+        pair_sort=pair_sort,
+    )
+    ctx.update(
+        {
+            "strategies": STRATEGIES,
+            "oob_pairs_toggle": False,
+            "oob_pairs_count": True,
+        }
+    )
+    return templates.TemplateResponse(
+        request,
+        "partials/pairs.html",
+        ctx,
+    )
+
+
+@app.post("/pairs/scan", response_class=HTMLResponse)
+def run_pairs_scan(
+    request: Request,
+    sports: list[str] = Form(default=DEFAULT_SPORTS),
+    min_ev_pct: float = Form(0.0),
+    render_panel: bool = Form(False),
+    pair_filter: str = Form("all"),
+    pair_max_hours: str = Form(""),
+    pair_sport: str = Form(""),
+    pair_sort: str = Form("ev"),
+):
+    report = pairs.scan_kalshi_pairs(
+        sports=sports,
+        min_ev=min_ev_pct / 100.0,
+    )
+    expired_count = db.upsert_pair_opportunities(
+        report.opportunities,
+        scanned_sports=report.scanned_sports,
+    )
+    summary_parts = [
+        f"Scanned {len(report.scanned_sports)} sport(s) "
+        f"(0 Odds cr · {report.markets_inspected} Kalshi mkts), "
+        f"+{len(report.opportunities)} pair(s)"
+    ]
+    if expired_count:
+        summary_parts.append(f"{expired_count} expired")
+    if report.skipped_sports:
+        skipped_txt = ", ".join(
+            f"{k.split('_')[-1].upper()}: {v}"
+            for k, v in report.skipped_sports.items()
+        )
+        summary_parts.append(f"Skipped [{skipped_txt}]")
+    pair_scan_summary = " · ".join(summary_parts)
+
+    pair_ctx = _pairs_context(
+        pair_view="open",
+        pair_filter=pair_filter,
+        pair_max_hours=pair_max_hours,
+        pair_sport=pair_sport,
+        pair_sort=pair_sort,
+    )
+    if render_panel:
+        return templates.TemplateResponse(
+            request,
+            "partials/view_panel.html",
+            {
+                "active_tab": "leads",
+                "lead_mode": "pairs",
+                "sort_by": "date_edge",
+                "edge_view": "open",
+                "dismissed_count": db.count_active_dismissed_edges(),
+                "max_order": f"{kalshi_mod.MAX_ORDER_DOLLARS:.2f}",
+                "strategies": STRATEGIES,
+                "edges": [],
+                "positions": [],
+                "orders": [],
+                "pair_scan_summary": pair_scan_summary,
+                **pair_ctx,
+            },
+        )
+    return templates.TemplateResponse(
+        request,
+        "partials/pairs.html",
+        {
+            **pair_ctx,
+            "strategies": STRATEGIES,
+            "pair_scan_summary": pair_scan_summary,
+            "oob_pairs_toggle": True,
+            "oob_pairs_count": True,
+        },
+    )
+
+
+@app.post("/pairs/{pair_key}/leg/{leg_num}/bet", response_class=HTMLResponse)
+def place_pair_leg_bet(
+    request: Request,
+    pair_key: str,
+    leg_num: int,
+    contracts: float | None = Form(None),
+    stake: float | None = Form(None),
+    strategy_name: str = Form("maker_1c_2pct"),
+):
+    try:
+        qty_dec = Decimal(str(contracts)) if contracts is not None else None
+        stake_dec = Decimal(str(stake)) if stake is not None else None
+        res = kalshi_client.place_pair_leg_order(
+            pair_key=pair_key,
+            leg_num=leg_num,
+            max_cost=stake_dec,
+            strategy_name=strategy_name,
+            contracts=qty_dec,
+        )
+    except Exception:
+        logger.exception("Unexpected error placing pair leg %s for %s", leg_num, pair_key)
+        return templates.TemplateResponse(
+            request,
+            "partials/bet_result.html",
+            {
+                "status": "error",
+                "error": "Internal error placing pair leg order; check server logs.",
+            },
+        )
+    if not res["ok"]:
+        return templates.TemplateResponse(
+            request,
+            "partials/bet_result.html",
+            {
+                "status": "blocked",
+                "error": res["error"],
+            },
+        )
+    extra_note = (
+        f"Leg {leg_num} · Both legs placed"
+        if res.get("both_legs_placed")
+        else f"Leg {leg_num} · Match Leg {res.get('other_leg_num')} qty: {res.get('matched_contracts')}x"
+    )
+    return templates.TemplateResponse(
+        request,
+        "partials/bet_result.html",
+        {
+            "status": "ok",
+            "mode": res["mode"],
+            "side": res["side"],
+            "style": res["style"],
+            "contracts": res["contracts"],
+            "ticker": res.get("ticker", ""),
+            "price": res["price"],
+            "cost": res["cost"],
+            "order_id": res["order_id"],
+            "extra_note": extra_note,
+        },
+        headers={"HX-Trigger": "statsUpdated"},
+    )
+
+
+@app.post("/pairs/{pair_key}/dismiss", response_class=HTMLResponse)
+def dismiss_pair(
+    request: Request,
+    pair_key: str,
+    pair_view: str = Form("open"),
+):
+    db.set_pair_status(pair_key, "dismissed")
+    return templates.TemplateResponse(
+        request,
+        "partials/pairs_dismissed_toggle.html",
+        {
+            "pairs_dismissed_count": db.count_active_dismissed_pairs(),
+            "pair_view": pair_view if pair_view in VALID_PAIR_VIEWS else "open",
+            "oob": True,
+        },
+    )
+
+
+@app.post("/pairs/{pair_key}/restore", response_class=HTMLResponse)
+def restore_pair(
+    request: Request,
+    pair_key: str,
+    pair_view: str = Form("dismissed"),
+):
+    db.set_pair_status(pair_key, "open")
+    return templates.TemplateResponse(
+        request,
+        "partials/pairs_dismissed_toggle.html",
+        {
+            "pairs_dismissed_count": db.count_active_dismissed_pairs(),
+            "pair_view": pair_view if pair_view in VALID_PAIR_VIEWS else "dismissed",
+            "oob": True,
+        },
     )
 
 
@@ -998,6 +1668,10 @@ def history_partial(
     market_type: str = Query(""),
     strategy: str = Query(""),
     status: str = Query(""),
+    source: str = Query(""),
+    section: str = Query("overview"),
+    date_range: str = Query("all"),
+    history_mode: str = Query(""),
 ):
     return templates.TemplateResponse(
         request,
@@ -1007,12 +1681,21 @@ def history_partial(
             market_type=market_type,
             strategy=strategy,
             status=status,
+            source=source,
+            section=section,
+            date_range=date_range,
+            history_mode=history_mode,
         ),
     )
 
 
 @app.post("/history/sync", response_class=HTMLResponse)
-def sync_history_route(request: Request):
+def sync_history_route(
+    request: Request,
+    section: str = Query("overview"),
+    date_range: str = Query("all"),
+    history_mode: str = Query(""),
+):
     mode = kalshi_mod.TRADING_MODE
     if mode == "paper":
         res = paper.settle_paper_markets()
@@ -1025,12 +1708,19 @@ def sync_history_route(request: Request):
         res = analytics.sync_prod_settlements()
         msg = (
             f"Synced prod history: {clv_n} pre-game CLV snapshot(s), "
-            f"{res['settled']} settled across {res['checked']} market(s)"
+            f"{res.get('filled', 0)} filled, {res['settled']} settled, "
+            f"{res.get('canceled', 0)} canceled across {res['checked']} market(s)"
         )
     return templates.TemplateResponse(
         request,
         "partials/history.html",
-        _history_context(flash=msg, flash_ok=True),
+        _history_context(
+            section=section,
+            date_range=date_range,
+            history_mode=history_mode,
+            flash=msg,
+            flash_ok=True,
+        ),
         headers={"HX-Trigger": "statsUpdated"},
     )
 
@@ -1041,14 +1731,28 @@ def export_history_csv(
     market_type: str = Query(""),
     strategy: str = Query(""),
     status: str = Query(""),
+    source: str = Query(""),
+    date_range: str = Query("all"),
+    history_mode: str = Query(""),
 ):
-    mode = kalshi_mod.TRADING_MODE
+    eff_mode = (
+        history_mode.strip().lower()
+        if history_mode and history_mode.strip().lower() in VALID_HISTORY_MODES
+        else kalshi_mod.TRADING_MODE
+    )
+    eff_range = (
+        date_range.strip().lower()
+        if date_range and date_range.strip().lower() in VALID_DATE_RANGES
+        else "all"
+    )
     trades = db.get_trade_history(
-        mode,
+        eff_mode,
         sport=sport,
         market_type=market_type,
         strategy=strategy,
         status=status,
+        source=source,
+        date_range=eff_range,
         limit=5000,
     )
     csv_body = analytics.format_history_csv(trades)
@@ -1056,6 +1760,6 @@ def export_history_csv(
         content=csv_body,
         media_type="text/csv; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="spread-history-{mode}.csv"'
+            "Content-Disposition": f'attachment; filename="spread-history-{eff_mode}.csv"'
         },
     )

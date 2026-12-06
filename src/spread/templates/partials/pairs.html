@@ -1,0 +1,251 @@
+{% if oob_pairs_toggle %}
+{% with oob=true %}
+{% include "partials/pairs_dismissed_toggle.html" %}
+{% endwith %}
+{% endif %}
+{% if oob_pairs_count %}
+{% with oob=true %}
+{% include "partials/pairs_count_badge.html" %}
+{% endwith %}
+{% endif %}
+
+{% if pair_scan_summary %}
+<div class="mb-3 px-3 py-2 rounded-lg bg-zinc-900/70 border border-zinc-800 text-[11px] font-mono text-zinc-300">
+    {{ pair_scan_summary }}
+</div>
+{% endif %}
+
+{% if not pairs %}
+<div class="text-center py-12 bg-zinc-900/50 border border-zinc-800 rounded-xl text-zinc-400 text-sm space-y-2.5">
+    {% if pair_filters_active and (pairs_total_count or 0) > 0 %}
+    <div>
+        No pairs match the current filters ({{ pairs_total_count }} {{ 'dismissed' if pair_view == 'dismissed' else 'open' }} total).
+    </div>
+    <button type="button" onclick="resetPairFilters()"
+        class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-mono font-medium">
+        Reset Filters
+    </button>
+    {% elif pair_view == 'dismissed' %}
+    <div>No dismissed upcoming cross-market pairs right now.</div>
+    {% else %}
+    <div>
+        No cross-market pairs or middles loaded. Click <strong>Scan Pairs (0 cr)</strong> to scan Kalshi ML &amp; Spread
+        markets with zero Odds API credits.
+    </div>
+    {% endif %}
+</div>
+{% else %}
+{% for p in pairs %}
+<div id="pair-card-{{ p.card_dom_id }}" data-pair-key="{{ p.pair_key }}"
+    class="bg-zinc-900 border {{ 'border-emerald-700/80' if p.is_strict_taker_arb else ('border-amber-700/80' if p.is_strict_maker_arb else ('border-zinc-800/80 opacity-90' if pair_view == 'dismissed' else 'border-zinc-800')) }} rounded-xl p-4">
+    <div class="flex items-start justify-between gap-2">
+        <div>
+            <div class="flex flex-wrap items-center gap-1.5">
+                {% if p.is_strict_taker_arb %}
+                <span class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700">
+                    Strict Taker Arb
+                </span>
+                {% elif p.is_strict_maker_arb %}
+                <span class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/80">
+                    Strict Maker Arb
+                </span>
+                {% endif %}
+                <span
+                    class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded {{ 'bg-indigo-950 text-indigo-300 border border-indigo-800/70' if p.pair_type == 'ml_parity' else ('bg-purple-950 text-purple-300 border border-purple-800/70' if p.pair_type == 'ml_spread_middle' else 'bg-cyan-950 text-cyan-300 border border-cyan-800/70') }}">
+                    {{ p.pair_type_badge }}
+                </span>
+                <span class="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{{ p.sport }}</span>
+                <span class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-800">
+                    0 Odds Cr
+                </span>
+                {% if pair_view == 'dismissed' %}
+                <span class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/70">
+                    Dismissed
+                </span>
+                {% endif %}
+            </div>
+            <h2 class="text-base font-semibold mt-1.5">{{ p.matchup }}</h2>
+            <div class="flex flex-wrap items-center gap-2 mt-1">
+                <span class="text-xs font-mono text-zinc-400">{{ p.event_date_display }}</span>
+                <span
+                    class="text-[11px] font-mono px-1.5 py-0.5 rounded {{ 'bg-amber-950/70 text-amber-300 border border-amber-800/70' if p.is_long_lockup else 'bg-zinc-800/80 text-zinc-300' }}">
+                    {{ p.event_rel_display }}
+                </span>
+            </div>
+        </div>
+        <div class="text-right shrink-0">
+            <div class="{{ 'text-emerald-400' if p.maker_middle_ev >= 0 else 'text-zinc-400' }} font-mono font-bold text-lg">
+                {{ p.maker_middle_ev_display }}
+            </div>
+            <div class="text-[11px] text-zinc-400">
+                {{ 'Strict Taker Arb' if p.is_strict_taker_arb else ('Strict Maker Arb (Fill Risk)' if p.is_strict_maker_arb else 'Maker Middle EV (1x)') }}
+            </div>
+        </div>
+    </div>
+
+    <!-- Paired Legs Breakdown -->
+    <div class="space-y-1.5 my-3 text-xs font-mono">
+        <div class="flex flex-wrap items-center justify-between gap-2 bg-zinc-950/60 border border-zinc-800 rounded-lg px-2.5 py-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="text-[10px] text-zinc-500 uppercase">Leg 1</span>
+                <span class="font-semibold text-zinc-100">{{ p.leg1_label }}</span>
+                <span
+                    class="text-[10px] px-1.5 py-0.5 rounded {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800/70' if p.leg1_side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800/70' }}">
+                    BUY {{ p.leg1_side }}
+                </span>
+                <a href="{{ p.leg1_url }}" target="_blank" rel="noopener noreferrer"
+                    class="text-[11px] text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                    {{ p.leg1_ticker }} ↗
+                </a>
+                {% if p.leg1_fractional %}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">0.01x</span>
+                {% endif %}
+                {% if p.leg1_active_qty %}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70">
+                    Active ({{ p.leg1_active_qty }}x)
+                </span>
+                {% endif %}
+            </div>
+            <div class="text-zinc-300 shrink-0">
+                Maker <span class="text-zinc-100 font-semibold">{{ "%.0f"|format(p.leg1_maker_price * 100) }}¢</span>
+                <span class="text-zinc-500">/ Ask {{ "%.0f"|format(p.leg1_ask * 100) }}¢</span>
+            </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 bg-zinc-950/60 border border-zinc-800 rounded-lg px-2.5 py-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="text-[10px] text-zinc-500 uppercase">Leg 2</span>
+                <span class="font-semibold text-zinc-100">{{ p.leg2_label }}</span>
+                <span
+                    class="text-[10px] px-1.5 py-0.5 rounded {{ 'bg-emerald-950 text-emerald-300 border border-emerald-800/70' if p.leg2_side == 'YES' else 'bg-rose-950 text-rose-300 border border-rose-800/70' }}">
+                    BUY {{ p.leg2_side }}
+                </span>
+                <a href="{{ p.leg2_url }}" target="_blank" rel="noopener noreferrer"
+                    class="text-[11px] text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
+                    {{ p.leg2_ticker }} ↗
+                </a>
+                {% if p.leg2_fractional %}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">0.01x</span>
+                {% endif %}
+                {% if p.leg2_active_qty %}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70">
+                    Active ({{ p.leg2_active_qty }}x)
+                </span>
+                {% endif %}
+            </div>
+            <div class="text-zinc-300 shrink-0">
+                Maker <span class="text-zinc-100 font-semibold">{{ "%.0f"|format(p.leg2_maker_price * 100) }}¢</span>
+                <span class="text-zinc-500">/ Ask {{ "%.0f"|format(p.leg2_ask * 100) }}¢</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Pair Economics Grid -->
+    <div class="grid grid-cols-4 gap-2 my-3 text-xs bg-zinc-950/60 rounded-lg p-2.5 font-mono">
+        <div>
+            <span class="text-zinc-500 block">Maker Cost + Fees</span>
+            <span class="text-zinc-100 font-semibold">{{ p.maker_total_cost_display }}</span>
+            <span class="text-[10px] text-zinc-400 block">Fee {{ p.maker_total_fee_display }}</span>
+        </div>
+        <div>
+            <span class="text-zinc-500 block">Floor P&amp;L (1x)</span>
+            <span class="{{ 'text-emerald-400' if p.maker_floor_pnl >= 0 else 'text-zinc-200' }} font-semibold">{{ p.maker_floor_pnl_display }}</span>
+            <span class="text-[10px] text-zinc-400 block">Taker {{ p.taker_floor_pnl_display }}</span>
+        </div>
+        <div>
+            <span class="text-zinc-500 block">Middle Bonus</span>
+            <span class="text-zinc-100 font-semibold">{{ p.middle_prior_display }}</span>
+            <span class="text-[10px] text-zinc-400 block">Historical Prior</span>
+        </div>
+        <div>
+            <span class="text-zinc-500 block">Maker Middle EV</span>
+            <span class="{{ 'text-emerald-400' if p.maker_middle_ev >= 0 else 'text-zinc-300' }} font-semibold">{{ p.maker_middle_ev_display }}</span>
+            <span class="text-[10px] text-zinc-400 block">Taker {{ p.taker_middle_ev_display }}</span>
+        </div>
+    </div>
+
+    <div class="text-[11px] font-mono text-zinc-400 mb-2">{{ p.middle_label }}</div>
+    {% if p.mirror_note %}
+    <div class="mb-2 px-2.5 py-1.5 rounded-lg bg-sky-950/70 border border-sky-800 text-[11px] font-mono text-sky-200">
+        {{ p.mirror_note }}
+    </div>
+    {% endif %}
+
+    <!-- Manual Leg-by-Leg Placement Forms -->
+    <div class="space-y-1.5 pt-1">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <form hx-post="/pairs/{{ p.pair_key|urlencode }}/leg/1/bet"
+                hx-target="#pair-leg1-res-{{ p.card_dom_id }}" hx-swap="innerHTML"
+                data-confirm-trade="true" data-pair-leg="1"
+                data-ticker="{{ p.leg1_ticker }}" data-side="{{ p.leg1_side }}"
+                data-maker-price="{{ '%.2f'|format(p.leg1_maker_price) }}"
+                data-ask="{{ '%.2f'|format(p.leg1_ask) }}"
+                data-fractional="{{ 'true' if p.leg1_fractional else 'false' }}"
+                class="flex flex-wrap items-center gap-2 flex-1">
+                <select name="strategy_name" onchange="updatePairLegButton(this)"
+                    class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono">
+                    {% for key, s in strategies.items() %}
+                    <option value="{{ key }}" data-is-maker="{{ 'true' if s.prefer_maker else 'false' }}" {{ 'selected' if key=='maker_1c_2pct' else '' }}>{{ s.label }}</option>
+                    {% endfor %}
+                </select>
+                <div class="flex items-center gap-1">
+                    <label class="text-xs font-mono text-zinc-400">Qty</label>
+                    <input type="number" name="contracts" step="{{ p.leg1_step }}" min="{{ p.leg1_step }}"
+                        value="{{ p.default_qty }}" data-pair-qty-leg="1" oninput="syncPairMatchedQty(this)"
+                        class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
+                </div>
+                <button type="submit" data-pair-submit="1"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium">
+                    Place Maker Leg 1
+                </button>
+            </form>
+        </div>
+        <div id="pair-leg1-res-{{ p.card_dom_id }}"></div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <form hx-post="/pairs/{{ p.pair_key|urlencode }}/leg/2/bet"
+                hx-target="#pair-leg2-res-{{ p.card_dom_id }}" hx-swap="innerHTML"
+                data-confirm-trade="true" data-pair-leg="2"
+                data-ticker="{{ p.leg2_ticker }}" data-side="{{ p.leg2_side }}"
+                data-maker-price="{{ '%.2f'|format(p.leg2_maker_price) }}"
+                data-ask="{{ '%.2f'|format(p.leg2_ask) }}"
+                data-fractional="{{ 'true' if p.leg2_fractional else 'false' }}"
+                class="flex flex-wrap items-center gap-2 flex-1">
+                <select name="strategy_name" onchange="updatePairLegButton(this)"
+                    class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono">
+                    {% for key, s in strategies.items() %}
+                    <option value="{{ key }}" data-is-maker="{{ 'true' if s.prefer_maker else 'false' }}" {{ 'selected' if key=='maker_1c_2pct' else '' }}>{{ s.label }}</option>
+                    {% endfor %}
+                </select>
+                <div class="flex items-center gap-1">
+                    <label class="text-xs font-mono text-zinc-400">Qty</label>
+                    <input type="number" name="contracts" step="{{ p.leg2_step }}" min="{{ p.leg2_step }}"
+                        value="{{ p.default_qty }}" data-pair-qty-leg="2" oninput="syncPairMatchedQty(this)"
+                        class="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
+                </div>
+                <button type="submit" data-pair-submit="2"
+                    class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium">
+                    Place Maker Leg 2
+                </button>
+            </form>
+            {% if pair_view == 'dismissed' %}
+            <button hx-post="/pairs/{{ p.pair_key|urlencode }}/restore"
+                hx-vals='{"pair_view": "{{ pair_view or "dismissed" }}"}'
+                hx-target="#pair-card-{{ p.card_dom_id }}" hx-swap="outerHTML"
+                class="px-3 py-1.5 rounded-lg bg-indigo-950 hover:bg-indigo-900 text-indigo-200 border border-indigo-800 text-xs">
+                Restore
+            </button>
+            {% else %}
+            <button hx-post="/pairs/{{ p.pair_key|urlencode }}/dismiss"
+                hx-vals='{"pair_view": "{{ pair_view or "open" }}"}'
+                hx-target="#pair-card-{{ p.card_dom_id }}" hx-swap="outerHTML"
+                class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs">
+                Dismiss
+            </button>
+            {% endif %}
+        </div>
+        <div id="pair-leg2-res-{{ p.card_dom_id }}"></div>
+    </div>
+</div>
+{% endfor %}
+{% endif %}

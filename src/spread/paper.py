@@ -9,6 +9,7 @@ from typing import Any
 from spread import analytics, db
 from spread.alerts import alert_manager
 from spread.config import settings
+from spread.strategy import format_contracts
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ def try_fill_resting_paper_orders_for_quote(
                 ticker,
                 side,
                 r["price_dollars"],
-                r["contracts"],
+                format_contracts(r["contracts"]),
             )
             filled += 1
     return filled
@@ -161,14 +162,14 @@ def settle_paper_markets(
         ]
         for r in filled_rows:
             order_side = (r["side"] or "yes").strip().lower()
-            contracts = int(r["contracts"])
+            contracts = Decimal(str(r["contracts"])).quantize(Decimal("0.01"))
             cost = Decimal(r["cost_dollars"])
             fee = Decimal(r["fee_dollars"] or "0.00")
 
             if m_result == "void":
                 pnl = Decimal("0.00")
             elif m_result == order_side:
-                pnl = (Decimal(contracts) - cost - fee).quantize(Decimal("0.01"))
+                pnl = (contracts - cost - fee).quantize(Decimal("0.01"))
             else:
                 pnl = -(cost + fee).quantize(Decimal("0.01"))
 

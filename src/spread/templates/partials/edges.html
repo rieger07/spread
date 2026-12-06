@@ -15,7 +15,7 @@
     {% if edge_view == 'dismissed' %}
     No dismissed upcoming edges right now.
     {% else %}
-    No open edges above threshold. Set <strong>Min %</strong> to <code>-10</code> and hit <strong>Scan Now</strong> to
+    No open edges above threshold. Set <strong>Maker Min %</strong> to <code>-10</code> and hit <strong>Scan Now</strong> to
     load the slate for testing.
     {% endif %}
 </div>
@@ -40,6 +40,9 @@
     data-taker-kelly-label="{{ e.taker_kelly_label or '' }}"
     data-maker-ev="{{ e.maker_kelly_ev or '' }}"
     data-taker-ev="{{ e.taker_kelly_ev or '' }}"
+    data-maker-contracts="{{ e.maker_kelly_contracts or '' }}"
+    data-taker-contracts="{{ e.taker_kelly_contracts or '' }}"
+    data-fractional="{{ 'true' if e.fractional_enabled else 'false' }}"
     data-book-source="{{ e.book_source }}"
     class="bg-zinc-900 border {{ 'border-zinc-800/80 opacity-90' if edge_view == 'dismissed' else 'border-zinc-800' }} rounded-xl p-4">
     <div class="flex items-start justify-between gap-2">
@@ -102,7 +105,7 @@
                 {{ e.maker_kelly_label or (('$' ~ e.maker_kelly_stake) if (e.maker_kelly_stake and (e.maker_kelly_stake|float) > 0) else 'Pass ($0.00)') }}
             </span>
             <span data-ev-val class="text-[10px] text-emerald-400 block">
-                {{ ('EV $' ~ e.maker_kelly_ev) if e.maker_kelly_ev else e.book_source }}
+                {% if e.maker_kelly_ev %}EV ${{ e.maker_kelly_ev }}{% if e.maker_kelly_contracts %} · {{ e.maker_kelly_contracts }}x{% endif %}{% else %}{{ e.book_source }}{% endif %}
             </span>
         </div>
     </div>

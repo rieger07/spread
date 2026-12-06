@@ -459,7 +459,10 @@ class Phase2Tests(unittest.TestCase):
         with db.get_conn() as conn:
             conn.execute(
                 """
-                INSERT INTO edges VALUES (
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES (
                     'KXNBAGAME-DISMISSED-BOS', 'YES', 'NBA', 'ML', 'LAL @ BOS',
                     '2099-01-01T00:00:00Z', 'Boston Celtics', 0.40, 0.50, 0.02, 0.08,
                     'sharp', 100, 'dismissed', '2026-01-01T00:00:00Z'
@@ -468,7 +471,10 @@ class Phase2Tests(unittest.TestCase):
             )
             conn.execute(
                 """
-                INSERT INTO edges VALUES (
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES (
                     'KXNFLGAME-OTHER-BUF', 'YES', 'NFL', 'ML', 'NE @ BUF',
                     '2099-01-01T00:00:00Z', 'Buffalo Bills', 0.40, 0.50, 0.02, 0.08,
                     'sharp', 100, 'open', '2026-01-01T00:00:00Z'

@@ -28,6 +28,99 @@
     {% include "partials/history.html" %}
 </section>
 {% else %}
+<div class="flex flex-wrap items-center justify-between gap-2 mb-3 bg-zinc-900/60 border border-zinc-800 rounded-xl p-2">
+    <div class="inline-flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5 text-[11px] font-mono">
+        <button type="button"
+            hx-get="/views/leads?lead_mode=directional&amp;sort={{ sort_by or 'date_edge' }}&amp;edge_view={{ edge_view or 'open' }}"
+            hx-target="#view-content"
+            class="px-2.5 py-1 rounded-md transition {{ 'bg-indigo-600 text-white' if lead_mode != 'pairs' else 'text-zinc-400 hover:text-zinc-200' }}">
+            Directional (Odds API)
+        </button>
+        <button type="button"
+            hx-get="/views/leads?lead_mode=pairs&amp;pair_view={{ pair_view or 'open' }}"
+            hx-target="#view-content"
+            class="px-2.5 py-1 rounded-md transition {{ 'bg-indigo-600 text-white' if lead_mode == 'pairs' else 'text-zinc-400 hover:text-zinc-200' }}">
+            Pairs &amp; Middles (0 cr)
+        </button>
+    </div>
+    {% if lead_mode == 'pairs' %}
+    <button type="button" id="scan-pairs-btn"
+        hx-post="/pairs/scan" hx-target="#pair-list" hx-swap="innerHTML"
+        hx-include="#scan-form input[name='sports'], #pair-filters-bar [name]" hx-indicator="#pair-scan-spinner"
+        class="px-3 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 text-sky-200 border border-sky-700 text-xs font-mono font-medium inline-flex items-center gap-1.5">
+        <span>Scan Pairs (0 cr)</span>
+        <span id="pair-scan-spinner" class="htmx-indicator animate-spin">⟳</span>
+    </button>
+    {% else %}
+    <button type="button" id="scan-pairs-btn"
+        hx-post="/pairs/scan" hx-vals='{"render_panel": "true"}' hx-target="#view-content" hx-swap="innerHTML"
+        hx-include="#scan-form input[name='sports']" hx-indicator="#pair-scan-spinner"
+        class="px-3 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 text-sky-200 border border-sky-700 text-xs font-mono font-medium inline-flex items-center gap-1.5">
+        <span>Scan Pairs (0 cr)</span>
+        <span id="pair-scan-spinner" class="htmx-indicator animate-spin">⟳</span>
+    </button>
+    {% endif %}
+</div>
+
+{% if lead_mode == 'pairs' %}
+<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-mono uppercase tracking-wider text-zinc-400">Cross-Market Pairs</span>
+        {% with oob=false %}
+        {% include "partials/pairs_dismissed_toggle.html" %}
+        {% endwith %}
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+        {% with oob=false %}
+        {% include "partials/pairs_count_badge.html" %}
+        {% endwith %}
+        <span class="text-[11px] font-mono text-zinc-500">· 0 Odds cr</span>
+    </div>
+</div>
+<div id="pair-filters-bar" class="bg-zinc-900/60 border border-zinc-800 rounded-xl p-2.5 mb-3 space-y-2.5 text-[11px] font-mono">
+    <input type="hidden" name="pair_filter" id="pair-filter-input" value="{{ pair_filter or 'all' }}" />
+    <div class="flex flex-wrap items-center gap-1.5">
+        {% for fkey, flabel in [('all', 'All'), ('strict_taker', 'Strict Taker'), ('strict_arb', 'Strict Arb'), ('positive_ev', '+EV Only'), ('middles', 'Middles'), ('ml_parity', 'ML Parity')] %}
+        <button type="button" data-pair-filter-btn="{{ fkey }}" onclick="selectPairFilter('{{ fkey }}')"
+            class="px-2 py-1 rounded-md border transition {{ 'bg-indigo-600 text-white border-indigo-500' if (pair_filter or 'all') == fkey else 'bg-zinc-950 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700' }}">
+            {{ flabel }}
+        </button>
+        {% endfor %}
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+            <select name="pair_max_hours" id="pair-max-hours-select" onchange="refreshPairsList()"
+                class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
+                <option value="" {{ 'selected' if not pair_max_hours else '' }}>Any Lockup</option>
+                <option value="24" {{ 'selected' if pair_max_hours == '24' else '' }}>&le; 24h</option>
+                <option value="48" {{ 'selected' if pair_max_hours == '48' else '' }}>&le; 48h</option>
+                <option value="168" {{ 'selected' if pair_max_hours == '168' else '' }}>&le; 7d</option>
+            </select>
+            <select name="pair_sport" id="pair-sport-select" onchange="refreshPairsList()"
+                class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
+                <option value="" {{ 'selected' if not pair_sport else '' }}>All Sports</option>
+                {% for sp in pair_sport_options or ['NBA', 'NFL', 'NCAAB', 'NHL'] %}
+                <option value="{{ sp }}" {{ 'selected' if pair_sport == sp else '' }}>{{ sp }}</option>
+                {% endfor %}
+            </select>
+            <select name="pair_sort" id="pair-sort-select" onchange="refreshPairsList()"
+                class="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs font-mono text-zinc-200">
+                <option value="ev" {{ 'selected' if (pair_sort or 'ev') == 'ev' else '' }}>Best EV</option>
+                <option value="date_ev" {{ 'selected' if pair_sort == 'date_ev' else '' }}>Soonest + EV</option>
+                <option value="date" {{ 'selected' if pair_sort == 'date' else '' }}>Soonest</option>
+                <option value="taker" {{ 'selected' if pair_sort == 'taker' else '' }}>Best Taker</option>
+            </select>
+        </div>
+        <button type="button" onclick="resetPairFilters()"
+            class="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[11px] font-mono">
+            Reset
+        </button>
+    </div>
+</div>
+<div id="pair-list" class="space-y-3">
+    {% include "partials/pairs.html" %}
+</div>
+{% else %}
 <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
     <div class="flex items-center gap-2">
         <span class="text-xs font-mono uppercase tracking-wider text-zinc-400">Sort Leads</span>
@@ -61,4 +154,5 @@
 <div id="edge-list" data-live-poll="edges" class="space-y-3">
     {% include "partials/edges.html" %}
 </div>
+{% endif %}
 {% endif %}
