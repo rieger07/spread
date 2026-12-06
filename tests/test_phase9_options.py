@@ -479,3 +479,119 @@ class Phase9OptionsTests(unittest.TestCase):
                     self.assertEqual(close_resp.status_code, 200)
                     self.assertEqual(mock_close.call_count, 2)
                     self.assertIn("Closed strategy legs:", close_resp.text)
+
+    def test_group_resting_orders_okc_condor_and_cancel_route(self) -> None:
+        future = (datetime.now(UTC) + timedelta(hours=6)).isoformat()
+        # Exact OKC resting orders from screenshot: SELL YES >4.5 @ 0.40 (== BUY NO @ 0.60) + BUY YES >2.5 @ 0.44
+        resting = [
+            {
+                "id": "ord-1",
+                "ticker": "KXNBASPREAD-26DEC06LALOKC-OKC5",
+                "action": "SELL",
+                "outcome_side": "YES",
+                "book_side": "ask",
+                "price": "0.40",
+                "contracts": "5",
+                "cost": "2.00",
+                "market_label": "Oklahoma City wins by over 4.5 points",
+                "matchup": "LAL at OKC",
+                "bid_dollars": 0.39,
+                "ask_dollars": 0.40,
+                "bid_cents": "39¢",
+                "ask_cents": "40¢",
+                "volume": 750.0,
+                "open_interest": 250.0,
+                "commence_time": future,
+                "kalshi_url": "https://kalshi.com/markets/kxnbaspread/KXNBASPREAD-26DEC06LALOKC-OKC5",
+            },
+            {
+                "id": "ord-2",
+                "ticker": "KXNBASPREAD-26DEC06LALOKC-OKC3",
+                "action": "BUY",
+                "outcome_side": "YES",
+                "book_side": "bid",
+                "price": "0.44",
+                "contracts": "5",
+                "cost": "2.20",
+                "market_label": "Oklahoma City wins by over 2.5 points",
+                "matchup": "LAL at OKC",
+                "bid_dollars": 0.44,
+                "ask_dollars": 0.45,
+                "bid_cents": "44¢",
+                "ask_cents": "45¢",
+                "volume": 820.0,
+                "open_interest": 310.0,
+                "commence_time": future,
+                "kalshi_url": "https://kalshi.com/markets/kxnbaspread/KXNBASPREAD-26DEC06LALOKC-OKC3",
+            },
+        ]
+        grouped = options.group_resting_orders_into_strategies(resting)
+        self.assertEqual(len(grouped), 1)
+        so = grouped[0]
+        self.assertTrue(so["is_multi_leg"])
+        self.assertEqual(so["strategy_type"], "long_condor")
+        self.assertEqual(so["strategy_badge"], "Long Condor")
+        self.assertEqual(so["target_label"], "Oklahoma City wins by 3–4")
+        self.assertEqual(so["matched_qty"], "5")
+        self.assertAlmostEqual(so["net_risk_cents_per_ct"], 4.0)
+        self.assertEqual(so["net_risk"], "0.20")
+        self.assertEqual(so["gross_cost"], "5.20")
+        self.assertEqual(so["max_profit"], "+4.80")
+        self.assertEqual(so["rr_display"], "24.0:1")
+
+        secret = "test-secret-key-with-plenty-of-entropy-123456"
+        pw_hash = security.hash_password("owner-password")
+        env = {
+            "SPREAD_AUTH_MODE": "password",
+            "SPREAD_SECRET_KEY": secret,
+            "SPREAD_ADMIN_PASSWORD_HASH": pw_hash,
+            "SPREAD_COOKIE_SECURE": "false",
+            "SPREAD_DISABLE_STREAM": "true",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with TestClient(app) as client:
+                client.get("/login")
+                csrf = security.verify_payload(
+                    client.cookies[security.CSRF_COOKIE_NAME],
+                    security.get_auth_settings().csrf_signing_secret(),
+                )["csrf"]
+                client.post(
+                    "/login",
+                    data={"password": "owner-password", "csrf_token": csrf},
+                    follow_redirects=False,
+                )
+                sess_csrf = security.verify_payload(
+                    client.cookies[security.SESSION_COOKIE_NAME], secret
+                )["csrf"]
+                hdr = {"X-CSRF-Token": sess_csrf}
+
+                with patch.object(kalshi.kalshi_client, "list_resting_orders", return_value=resting):
+                    resp = client.get("/orders")
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("Long Condor", resp.text)
+                    self.assertIn("Oklahoma City wins by 3–4", resp.text)
+                    self.assertIn("= BUY NO @ $0.60", resp.text)
+                    self.assertIn("Cancel All Legs", resp.text)
+
+                with (
+                    patch.object(kalshi.kalshi_client, "list_resting_orders", return_value=[]),
+                    patch.object(
+                        kalshi.kalshi_client,
+                        "cancel_order",
+                        return_value={"ok": True},
+                    ) as mock_cancel,
+                ):
+                    c_resp = client.post(
+                        "/orders/strategy/cancel",
+                        headers=hdr,
+                        data={
+                            "order_ids": ["ord-1", "ord-2"],
+                            "tickers": [
+                                "KXNBASPREAD-26DEC06LALOKC-OKC5",
+                                "KXNBASPREAD-26DEC06LALOKC-OKC3",
+                            ],
+                        },
+                    )
+                    self.assertEqual(c_resp.status_code, 200)
+                    self.assertEqual(mock_cancel.call_count, 2)
+                    self.assertIn("Canceled strategy orders (2)", c_resp.text)

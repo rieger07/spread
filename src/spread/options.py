@@ -717,14 +717,13 @@ def group_positions_into_strategies(
         if remaining[i] > Decimal("0") and remaining[j] > Decimal("0"):
             _emit_paired_strategy(i, j, info)
 
-    # Pre-parse resting BUY orders to annotate pending matching legs on standalone positions
-    parsed_resting: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    # Pre-parse resting orders to annotate pending matching legs on standalone positions
+    parsed_resting: list[tuple[dict[str, Any], dict[str, Any], str, Decimal]] = []
     for ro in resting_orders or []:
-        if str(ro.get("order_action") or "buy").lower() != "buy":
-            continue
         r_ticker = str(ro.get("ticker") or ro.get("kalshi_ticker") or "")
         if not r_ticker:
             continue
+        eff_side, eff_price = _normalize_resting_order_exposure(ro)
         parsed_resting.append(
             (
                 ro,
@@ -733,6 +732,8 @@ def group_positions_into_strategies(
                     label=str(ro.get("market_label") or ""),
                     matchup=str(ro.get("matchup") or ""),
                 ),
+                eff_side,
+                eff_price,
             )
         )
 
@@ -753,14 +754,12 @@ def group_positions_into_strategies(
 
         m = parsed[idx]
         pending_note = ""
-        for ro, rm in parsed_resting:
-            ro_side = str(ro.get("side") or "YES").upper()
+        for ro, rm, ro_side, ro_price_dec in parsed_resting:
             pair_check = _can_pair_legs(m, str(p.get("side") or "YES"), rm, ro_side)
             if pair_check is not None:
                 ro_qty = ro.get("remaining") or ro.get("contracts") or ""
-                ro_price = ro.get("price") or ro.get("price_dollars") or ""
                 pending_note = (
-                    f"Resting leg: {ro_qty}x {rm['team_display']} {ro_side} @ ${ro_price} "
+                    f"Resting leg: {ro_qty}x {rm['team_display']} {ro_side} @ ${ro_price_dec:.2f} "
                     f"({STRATEGY_TYPE_BADGES.get(pair_check['strategy_type'], 'Pair')})"
                 )
                 break
@@ -832,6 +831,194 @@ def group_positions_into_strategies(
         )
 
     # Multi-leg strategies first, then standalone digitals
+    strategies.sort(key=lambda s: (0 if s["is_multi_leg"] else 1, s["strategy_key"]))
+    return strategies
+
+
+def _normalize_resting_order_exposure(order: dict[str, Any]) -> tuple[str, Decimal]:
+    """Normalize a resting order's economic opening exposure (SELL YES @ p == BUY NO @ 1-p)."""
+    action = str(order.get("action") or order.get("order_action") or "BUY").strip().upper()
+    side = str(order.get("outcome_side") or order.get("side") or "YES").strip().upper()
+    raw_price = Decimal(str(order.get("price") or order.get("price_dollars") or "0.00")).quantize(
+        Decimal("0.01")
+    )
+    if action == "SELL":
+        eff_side = "NO" if side == "YES" else "YES"
+        eff_price = (Decimal("1.00") - raw_price).quantize(Decimal("0.01"))
+        return eff_side, eff_price
+    return side, raw_price
+
+
+def group_resting_orders_into_strategies(
+    orders: list[dict[str, Any]],
+    *,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Group resting orders into options strategies (handling Kalshi SELL YES == BUY NO)."""
+    if not orders:
+        return []
+
+    now = now_utc or datetime.now(UTC)
+    remaining: list[Decimal] = [
+        Decimal(str(o.get("contracts") or o.get("remaining") or "0")).quantize(Decimal("0.01"))
+        for o in orders
+    ]
+    exposures: list[tuple[str, Decimal]] = [
+        _normalize_resting_order_exposure(o) for o in orders
+    ]
+    parsed: list[dict[str, Any]] = [
+        parse_ticker_structure(
+            str(o.get("ticker") or ""),
+            label=str(o.get("market_label") or ""),
+            matchup=str(o.get("matchup") or ""),
+            sport_hint=str(o.get("sport") or ""),
+        )
+        for o in orders
+    ]
+
+    strategies: list[dict[str, Any]] = []
+    candidate_pairs: list[tuple[int, int, int, dict[str, Any]]] = []
+    n = len(orders)
+    for i in range(n):
+        if remaining[i] <= Decimal("0"):
+            continue
+        for j in range(i + 1, n):
+            if remaining[j] <= Decimal("0"):
+                continue
+            info = _can_pair_legs(
+                parsed[i],
+                exposures[i][0],
+                parsed[j],
+                exposures[j][0],
+            )
+            if info is not None:
+                prio = 0 if info["strategy_type"] == "long_pin" else (
+                    1 if info["strategy_type"] == "box_arb" else 2
+                )
+                candidate_pairs.append((prio, i, j, info))
+
+    candidate_pairs.sort(key=lambda x: (x[0], x[1], x[2]))
+    for _prio, i, j, info in candidate_pairs:
+        if remaining[i] <= Decimal("0") or remaining[j] <= Decimal("0"):
+            continue
+        idx1, idx2 = (j, i) if info.get("swapped") else (i, j)
+        o1, o2 = orders[idx1], orders[idx2]
+        m1, m2 = parsed[idx1], parsed[idx2]
+        s1, p1_dec = exposures[idx1]
+        s2, p2_dec = exposures[idx2]
+
+        matched_qty = min(remaining[idx1], remaining[idx2]).quantize(Decimal("0.01"))
+        remaining[idx1] = (remaining[idx1] - matched_qty).quantize(Decimal("0.01"))
+        remaining[idx2] = (remaining[idx2] - matched_qty).quantize(Decimal("0.01"))
+
+        stype = str(info["strategy_type"])
+        gross_cost_per_ct = (p1_dec + p2_dec).quantize(Decimal("0.01"))
+        gross_cost = (gross_cost_per_ct * matched_qty).quantize(Decimal("0.01"))
+        floor_per_ct = Decimal("1.00")
+        max_payout_per_ct = Decimal("1.00") if stype == "box_arb" else Decimal("2.00")
+        floor_payout = (floor_per_ct * matched_qty).quantize(Decimal("0.01"))
+        max_payout = (max_payout_per_ct * matched_qty).quantize(Decimal("0.01"))
+        net_risk_per_ct = (gross_cost_per_ct - floor_per_ct).quantize(Decimal("0.01"))
+        net_risk = (gross_cost - floor_payout).quantize(Decimal("0.01"))
+        max_profit_per_ct = (max_payout_per_ct - gross_cost_per_ct).quantize(Decimal("0.01"))
+        max_profit = (max_payout - gross_cost).quantize(Decimal("0.01"))
+
+        sport = m1["sport"] or m2["sport"] or ""
+        p1_yes = float(p1_dec) if s1 == "YES" else (1.0 - float(p1_dec))
+        p2_yes = float(p2_dec) if s2 == "YES" else (1.0 - float(p2_dec))
+        p_center = 0.5 * (p1_yes + p2_yes)
+        prior_prob = _estimate_window_prior(sport, info.get("exact_margins", []), p_center)
+        implied_prob_pct = (
+            round(max(0.0, float(net_risk_per_ct)) * 100.0, 1)
+            if stype != "box_arb"
+            else 0.0
+        )
+        expected_ev_per_ct = float(floor_per_ct - gross_cost_per_ct) + prior_prob
+        commence = str(o1.get("commence_time") or o2.get("commence_time") or "")
+
+        greeks = compute_strategy_greeks(
+            strategy_type=stype,
+            sport=sport,
+            commence_time=commence,
+            leg1_yes_prob=p1_yes,
+            leg1_side=s1,
+            leg1_strike=m1["strike"],
+            leg1_volume=float(o1.get("volume") or 0.0),
+            leg1_volume_24h=float(o1.get("volume_24h") or 0.0),
+            leg1_open_interest=float(o1.get("open_interest") or 0.0),
+            leg1_spread_cents=_leg_spread_cents(o1),
+            leg2_yes_prob=p2_yes,
+            leg2_side=s2,
+            leg2_strike=m2["strike"],
+            leg2_volume=float(o2.get("volume") or 0.0),
+            leg2_volume_24h=float(o2.get("volume_24h") or 0.0),
+            leg2_open_interest=float(o2.get("open_interest") or 0.0),
+            leg2_spread_cents=_leg_spread_cents(o2),
+            net_risk_per_ct=float(net_risk_per_ct),
+            gross_cost_per_ct=float(gross_cost_per_ct),
+            max_profit_per_ct=float(max_profit_per_ct),
+            expected_ev_per_ct=expected_ev_per_ct,
+            prior_prob=prior_prob,
+            window_width=max(1, int(info.get("window_width") or 1)),
+            now_utc=now,
+        )
+
+        # Annotate effective exposure on legs so SELL YES shows "(= BUY NO @ $0.60)" clearly
+        leg1_view = {**o1, "eff_side": s1, "eff_price": f"{p1_dec:.2f}"}
+        leg2_view = {**o2, "eff_side": s2, "eff_price": f"{p2_dec:.2f}"}
+        strat_key = f"order:{stype}:{o1['id']}:{o2['id']}"
+        strategies.append(
+            {
+                "strategy_key": strat_key,
+                "strategy_type": stype,
+                "strategy_badge": STRATEGY_TYPE_BADGES.get(stype, "Strategy"),
+                "is_multi_leg": True,
+                "sport": sport,
+                "matchup": str(o1.get("matchup") or o2.get("matchup") or ""),
+                "target_label": str(info["target_label"]),
+                "matched_qty": _format_qty(matched_qty),
+                "gross_cost": f"{gross_cost:.2f}",
+                "gross_cost_per_ct": f"{gross_cost_per_ct:.2f}",
+                "floor_payout": f"{floor_payout:.2f}",
+                "net_risk": f"{net_risk:.2f}",
+                "net_risk_cents_per_ct": round(float(net_risk_per_ct) * 100.0, 1),
+                "is_locked_arb": net_risk_per_ct < Decimal("0.00"),
+                "max_profit": f"{max_profit:+.2f}",
+                "max_profit_per_ct": f"{max_profit_per_ct:+.2f}",
+                "implied_prob_pct": implied_prob_pct,
+                "prior_prob_pct": round(prior_prob * 100.0, 1) if prior_prob > 0 else None,
+                "min_volume_display": format_compact_number(greeks["min_volume"]),
+                "min_oi_display": format_compact_number(greeks["min_open_interest"]),
+                "total_spread_cents": greeks["total_spread_cents"],
+                "delta": greeks["delta"],
+                "gamma": greeks["gamma"],
+                "is_delta_neutral": greeks["is_delta_neutral"],
+                "lockup_display": greeks["lockup_display"],
+                "annualized_roc_display": greeks["annualized_roc_display"],
+                "rr_display": greeks["rr_display"],
+                "legs": [leg1_view, leg2_view],
+            }
+        )
+
+    for idx, o in enumerate(orders):
+        if remaining[idx] <= Decimal("0"):
+            continue
+        s_eff, p_eff = exposures[idx]
+        m = parsed[idx]
+        strategies.append(
+            {
+                "strategy_key": f"order:standalone:{o.get('id')}",
+                "strategy_type": "standalone_digital",
+                "strategy_badge": "Standalone Order",
+                "is_multi_leg": False,
+                "sport": m["sport"],
+                "matchup": str(o.get("matchup") or ""),
+                "target_label": str(o.get("market_label") or o.get("ticker") or ""),
+                "matched_qty": _format_qty(remaining[idx]),
+                "legs": [{**o, "eff_side": s_eff, "eff_price": f"{p_eff:.2f}"}],
+            }
+        )
+
     strategies.sort(key=lambda s: (0 if s["is_multi_leg"] else 1, s["strategy_key"]))
     return strategies
 

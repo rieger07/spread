@@ -887,6 +887,7 @@ def _tab_context(
         "positions": [],
         "strategy_positions": [],
         "orders": [],
+        "strategy_orders": [],
     }
     if active_tab == "leads":
         if active_lead_mode == "pairs":
@@ -908,7 +909,7 @@ def _tab_context(
     elif active_tab == "positions":
         ctx.update(_positions_context())
     elif active_tab == "orders":
-        ctx["orders"] = kalshi_client.list_resting_orders()
+        ctx.update(_orders_context())
     elif active_tab == "history":
         ctx.update(_history_context())
     return ctx
@@ -1731,12 +1732,69 @@ def close_position_route(
     )
 
 
+def _orders_context(
+    *,
+    flash: str | None = None,
+    flash_ok: bool = True,
+) -> dict[str, Any]:
+    orders = kalshi_client.list_resting_orders()
+    strategy_orders = options.group_resting_orders_into_strategies(orders)
+    ctx: dict[str, Any] = {
+        "orders": orders,
+        "strategy_orders": strategy_orders,
+    }
+    if flash is not None:
+        ctx["flash"] = flash
+        ctx["flash_ok"] = flash_ok
+    return ctx
+
+
 @app.get("/orders", response_class=HTMLResponse)
 def orders_partial(request: Request):
     return templates.TemplateResponse(
         request,
         "partials/orders.html",
-        {"orders": kalshi_client.list_resting_orders()},
+        _orders_context(),
+    )
+
+
+@app.post("/orders/strategy/cancel", response_class=HTMLResponse)
+def cancel_strategy_orders_route(
+    request: Request,
+    order_ids: list[str] = Form(...),
+    tickers: list[str] = Form(...),
+):
+    if not order_ids or len(order_ids) != len(tickers):
+        return templates.TemplateResponse(
+            request,
+            "partials/orders.html",
+            _orders_context(
+                flash="Strategy cancel failed: mismatched order parameters.",
+                flash_ok=False,
+            ),
+        )
+    ok_ids: list[str] = []
+    err_msgs: list[str] = []
+    for oid, t in zip(order_ids, tickers, strict=True):
+        res = kalshi_client.cancel_order(oid, t)
+        if res.get("ok"):
+            ok_ids.append(oid)
+        else:
+            err_msgs.append(f"{oid}: {res.get('error', 'failed')}")
+    if ok_ids and not err_msgs:
+        msg = f"Canceled strategy orders ({len(ok_ids)}): {', '.join(ok_ids)}"
+        flash_ok = True
+    elif ok_ids and err_msgs:
+        msg = f"Partial cancel — OK: {', '.join(ok_ids)} | Failed: {'; '.join(err_msgs)}"
+        flash_ok = False
+    else:
+        msg = f"Strategy cancel failed: {'; '.join(err_msgs)}"
+        flash_ok = False
+    return templates.TemplateResponse(
+        request,
+        "partials/orders.html",
+        _orders_context(flash=msg, flash_ok=flash_ok),
+        headers={"HX-Trigger": "statsUpdated"},
     )
 
 
@@ -1788,11 +1846,7 @@ def amend_order_route(
     return templates.TemplateResponse(
         request,
         "partials/orders.html",
-        {
-            "orders": kalshi_client.list_resting_orders(),
-            "flash": msg,
-            "flash_ok": res["ok"],
-        },
+        _orders_context(flash=msg, flash_ok=res["ok"]),
         headers={"HX-Trigger": "statsUpdated"},
     )
 
@@ -1808,11 +1862,7 @@ def cancel_order_route(
     return templates.TemplateResponse(
         request,
         "partials/orders.html",
-        {
-            "orders": kalshi_client.list_resting_orders(),
-            "flash": msg,
-            "flash_ok": res["ok"],
-        },
+        _orders_context(flash=msg, flash_ok=res["ok"]),
         headers={"HX-Trigger": "statsUpdated"},
     )
 
