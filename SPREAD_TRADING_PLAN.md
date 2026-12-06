@@ -158,9 +158,9 @@ Continuously quote **both sides** (`YES bid` + `NO bid`) on wide, liquid Kalshi 
    - **Go-Live Gate:** Keep `SPREAD_MM_ENABLED=false` by default; require ≥ 100 simulated `paper` round-trips showing positive net spread capture after adverse-selection losses before enabling in `prod`.
 
 ### Phase C Implementation Checklist
-- [ ] Create `src/spread/quoter.py` (fair-anchored two-sided quote pricing, skew logic, market eligibility filters).
-- [ ] Add `SPREAD_MM_*` risk caps and kill-switch settings in `src/spread/config.py` & `.env.example` (all defaulting to off/safe caps).
-- [ ] Add scoped two-sided quote accounting and hard per-market exposure caps in `src/spread/kalshi.py` & `src/spread/db.py`.
-- [ ] Wire WS tick-driven requote & kill-switches (rapid move cancel, pre-game cancel, disconnect cancel, daily stop) in `src/spread/stream.py`.
-- [ ] Add paired vs unpaired MM attribution in `src/spread/analytics.py` & `history.html`.
-- [ ] Validate across simulated paper tick streams (including adverse news jump scenarios) and pass `ruff`, `node --check`, `mypy`, and `pytest`.
+- [x] Create `src/spread/quoter.py` (fair-anchored two-sided quote pricing, skew logic, market eligibility filters).
+- [x] Add `SPREAD_MM_*` risk caps and kill-switch settings in `src/spread/config.py` & `.env.example` (all defaulting to off/safe caps).
+- [x] Add scoped two-sided quote accounting and hard per-market exposure caps in `src/spread/kalshi.py` & `src/spread/db.py`.
+- [x] Wire WS tick-driven requote & kill-switches (rapid move cancel, pre-game cancel, disconnect cancel, daily stop) in `src/spread/stream.py`.
+- [x] Add paired vs unpaired MM attribution in `src/spread/analytics.py` & `history.html`.
+- [x] Validate across simulated paper tick streams (including adverse news jump scenarios) and pass `ruff`, `node --check`, `mypy`, and `pytest`.

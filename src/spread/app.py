@@ -624,6 +624,8 @@ def _strategy_display_label(strategy_key: str, order_style: str) -> str:
         return "Maker (-1¢)"
     if strategy_key == "taker_3pct":
         return "Taker"
+    if strategy_key == db.MM_STRATEGY_NAME:
+        return "Two-Sided MM"
     if strategy_key in STRATEGIES:
         return STRATEGIES[strategy_key].label
     return order_style.capitalize() if order_style else strategy_key
@@ -716,7 +718,7 @@ def _history_context(
         },
         "sport_options": [label for _, label in ALL_SPORTS],
         "market_options": ALL_MARKETS,
-        "strategy_options": list(STRATEGIES.keys()),
+        "strategy_options": [*list(STRATEGIES.keys()), db.MM_STRATEGY_NAME],
         "source_options": source_options,
         "flash": flash,
         "flash_ok": flash_ok,

@@ -352,6 +352,46 @@
         </table>
     </div>
 
+    <!-- Two-Sided Market Making Attribution (Paired vs. Unpaired) -->
+    <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-3 overflow-x-auto">
+        <div class="flex items-center justify-between gap-2 mb-2">
+            <span class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Two-Sided MM Attribution (Paired vs. Unpaired)</span>
+            <span class="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if proof.mm_attribution.go_live_gate.passed else 'bg-zinc-800 text-zinc-400 border-zinc-700' }}">
+                {% if proof.mm_attribution.go_live_gate.passed %}
+                GO-LIVE GATE READY ({{ proof.mm_attribution.go_live_gate.completed_roundtrips }}/{{ proof.mm_attribution.go_live_gate.required_roundtrips }})
+                {% else %}
+                PAPER GATE {{ proof.mm_attribution.go_live_gate.completed_roundtrips }}/{{ proof.mm_attribution.go_live_gate.required_roundtrips }}
+                {% endif %}
+            </span>
+        </div>
+        <table class="w-full text-left text-[11px] font-mono">
+            <thead>
+                <tr class="border-b border-zinc-800 text-zinc-500 uppercase text-[10px]">
+                    <th class="p-2">Component</th>
+                    <th class="p-2 text-right">Contracts</th>
+                    <th class="p-2 text-right">Round-Trips</th>
+                    <th class="p-2 text-right">Staked</th>
+                    <th class="p-2 text-right">Fees</th>
+                    <th class="p-2 text-right">Realized</th>
+                    <th class="p-2 text-right">ROI</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800">
+                {% for mr in proof.mm_attribution.rows %}
+                <tr>
+                    <td class="p-2 text-zinc-200 font-semibold whitespace-nowrap">{{ mr.label }}</td>
+                    <td class="p-2 text-right text-zinc-300">{{ mr.contracts }}</td>
+                    <td class="p-2 text-right text-zinc-400">{{ mr.round_trips if mr.key != 'unpaired' else "—" }}</td>
+                    <td class="p-2 text-right text-zinc-300">${{ mr.staked }}</td>
+                    <td class="p-2 text-right text-zinc-400">${{ mr.fees }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if mr.pnl_positive else 'text-rose-400' }}">${{ mr.pnl }}</td>
+                    <td class="p-2 text-right {{ 'text-emerald-400' if (mr.roi_pct or 0) >= 0 else 'text-rose-400' }}">{{ "%+.1f%%"|format(mr.roi_pct) if mr.roi_pct is not none else "—" }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
     <!-- Diagnostic Bucket Tables -->
     {% for tbl_title, rows in [
         ("Edge-Bucket Monotonicity", proof.edge_buckets),

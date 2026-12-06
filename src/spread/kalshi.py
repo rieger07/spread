@@ -52,6 +52,19 @@ SUBCENT_FEES = settings.subcent_fees
 AUTO_SCALP_ENABLED = settings.auto_scalp_enabled
 SCALP_MIN_PROFIT_CENTS = settings.scalp_min_profit_cents
 SCALP_CANCEL_BEFORE_START_MINS = settings.scalp_cancel_before_start_mins
+MM_ENABLED = settings.mm_enabled
+MM_MIN_WIDTH_CENTS = settings.mm_min_width_cents
+MM_SAFETY_BUFFER_CENTS = settings.mm_safety_buffer_cents
+MM_TARGET_MARGIN_CENTS = settings.mm_target_margin_cents
+MM_MAX_MARKET_DOLLARS = settings.mm_max_market_dollars
+MM_QUOTE_DOLLARS = settings.mm_quote_dollars
+MM_MAX_CONCURRENT_MARKETS = settings.mm_max_concurrent_markets
+MM_TOXIC_JUMP_CENTS = settings.mm_toxic_jump_cents
+MM_CUTOFF_MINS = settings.mm_cutoff_mins
+MM_MAX_DAILY_LOSS = settings.mm_max_daily_loss
+MM_FAIR_MAX_AGE_MINS = settings.mm_fair_max_age_mins
+MM_MIN_PAPER_ROUNDTRIPS = settings.mm_min_paper_roundtrips
+MM_WHITELIST = settings.mm_whitelist
 
 SERIES_SLUGS: dict[str, str] = {
     "kxnflgame": "nfl-game",
@@ -1874,6 +1887,8 @@ class KalshiClient:
         ).strip().lower()
         if order_action != "buy":
             return None
+        if str(row["strategy"] or "").strip() == db.MM_STRATEGY_NAME:
+            return None
 
         book_source = str((row["book_source"] if "book_source" in row_keys else "") or "")
         if not is_sharp_book_source(book_source):
@@ -2486,6 +2501,302 @@ class KalshiClient:
         res["matched_contracts"] = format_contracts(res["contracts"])
         res["both_legs_placed"] = both_placed
         return res
+
+    def place_mm_quote_order(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        limit_price: Decimal | float | str,
+        contracts: Decimal | int | float | str,
+        fair_prob: float,
+        edge_meta: dict[str, Any] | None = None,
+        live_quote_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Place one post-only two-sided MM quote leg with scoped duplicate-ticker rules."""
+        norm_side = side.strip().upper()
+        if norm_side not in ("YES", "NO"):
+            return {"ok": False, "error": f"Invalid MM quote side: {side}"}
+
+        try:
+            price = Decimal(str(limit_price)).quantize(Decimal("0.01"))
+            qty_raw = Decimal(str(contracts)).quantize(Decimal("0.01"))
+        except Exception:
+            return {"ok": False, "error": "Invalid MM quote price or contracts"}
+
+        if not (Decimal("0.01") <= price <= Decimal("0.98")):
+            return {"ok": False, "error": f"MM quote price {price} out of [0.01, 0.98]"}
+        if qty_raw < Decimal("0.01"):
+            return {"ok": False, "error": "MM quote contracts must be >= 0.01"}
+
+        if TRADING_MODE == "prod":
+            from spread.analytics import get_mm_paper_go_live_status
+
+            gate = get_mm_paper_go_live_status(min_roundtrips=MM_MIN_PAPER_ROUNDTRIPS)
+            if not gate["passed"]:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Prod MM go-live gate blocked: {gate['completed_roundtrips']}/"
+                        f"{gate['required_roundtrips']} paper round-trips "
+                        f"(net ${gate['total_pnl']}, paired ${gate['paired_pnl']})"
+                    ),
+                }
+            if not self.configured:
+                return {
+                    "ok": False,
+                    "error": "Kalshi API credentials missing for prod MM quote",
+                }
+
+        with self._order_lock:
+            # 1. Scoped duplicate-ticker guardrail:
+            #    - Never collide with directional/pair orders when PREVENT_DUPLICATE_TICKER=true.
+            #    - Allow at most 1 active resting YES quote and 1 active resting NO quote per ticker.
+            if PREVENT_DUPLICATE_TICKER and db.has_non_mm_active_exposure(
+                TRADING_MODE, ticker
+            ):
+                return {
+                    "ok": False,
+                    "error": f"MM quote blocked: non-MM active exposure already exists on {ticker}",
+                }
+
+            inv = db.get_mm_inventory(TRADING_MODE, ticker)
+            existing_side_resting = (
+                inv["resting_yes_orders"]
+                if norm_side == "YES"
+                else inv["resting_no_orders"]
+            )
+            if existing_side_resting:
+                return {
+                    "ok": False,
+                    "error": f"MM duplicate side blocked: active resting {norm_side} quote already exists on {ticker}",
+                }
+
+            # 2. Concurrent markets cap
+            active_mm_tickers = db.get_active_mm_tickers(TRADING_MODE)
+            if (
+                ticker not in active_mm_tickers
+                and len(active_mm_tickers) >= MM_MAX_CONCURRENT_MARKETS
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"MM concurrent market cap reached "
+                        f"({len(active_mm_tickers)}/{MM_MAX_CONCURRENT_MARKETS})"
+                    ),
+                }
+
+            # 3. Live quote validation & post-only cross check
+            live_quote = (
+                live_quote_override
+                if live_quote_override is not None
+                else self.get_live_market_quote(ticker)
+            )
+            raw_side_ask = (
+                live_quote.get("ask")
+                if norm_side == "YES"
+                else live_quote.get("no_ask")
+            )
+            if raw_side_ask is None:
+                return {
+                    "ok": False,
+                    "error": f"Live {norm_side} ask unavailable for {ticker}",
+                }
+            side_ask = Decimal(f"{float(raw_side_ask):.2f}")
+            if price >= side_ask:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"MM post-only {norm_side} bid {price:.2f} would cross "
+                        f"live ask {side_ask:.2f}"
+                    ),
+                }
+
+            market_frac = bool(live_quote.get("fractional_enabled"))
+            eff_allow_frac = bool(ALLOW_FRACTIONAL_CONTRACTS) and market_frac
+            if eff_allow_frac:
+                contracts_dec = qty_raw.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                if contracts_dec < Decimal("0.01"):
+                    return {"ok": False, "error": "Fractional contracts < 0.01"}
+            else:
+                contracts_dec = qty_raw.to_integral_value(rounding=ROUND_DOWN)
+                if contracts_dec < Decimal("1"):
+                    return {
+                        "ok": False,
+                        "error": "Whole contracts < 1 on non-fractional market",
+                    }
+
+            cost = (contracts_dec * price).quantize(Decimal("0.01"))
+            if cost < Decimal("0.01"):
+                return {"ok": False, "error": "MM quote cost < $0.01"}
+
+            use_subcent = bool(SUBCENT_FEES) and eff_allow_frac
+            fee_total = exact_kalshi_fee_dollars(
+                price,
+                contracts_dec,
+                coeff=KALSHI_SPORTS_MAKER_FEE_COEFF,
+                subcent=use_subcent,
+            )
+            fee_str = format_fee_dollars(fee_total)
+
+            # 4. Hard per-market exposure cap & standard portfolio guardrails
+            current_mkt_exp = Decimal(str(inv["total_exposure_dollars"]))
+            if current_mkt_exp + cost > MM_MAX_MARKET_DOLLARS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"MM per-market cap exceeded: ${current_mkt_exp:.2f} + ${cost:.2f} "
+                        f"> ${MM_MAX_MARKET_DOLLARS:.2f}"
+                    ),
+                }
+
+            if cost > MAX_ORDER_DOLLARS:
+                return {
+                    "ok": False,
+                    "error": f"Order ${cost:.2f} exceeds MAX_ORDER_DOLLARS (${MAX_ORDER_DOLLARS:.2f})",
+                }
+
+            daily_spend = self.get_daily_spend_dollars(fail_closed=True)
+            if daily_spend + cost > MAX_DAILY_SPEND_DOLLARS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Daily spend cap exceeded: ${daily_spend:.2f} + ${cost:.2f} "
+                        f"> ${MAX_DAILY_SPEND_DOLLARS:.2f}"
+                    ),
+                }
+
+            if TRADING_MODE == "paper":
+                avail_cash = db.get_paper_cash()
+            else:
+                bal = self.get_balance()
+                avail_cash = Decimal(bal["cash"]) - self.get_resting_buy_exposure_dollars()
+            if avail_cash - (cost + fee_total) < MIN_CASH_RESERVE_DOLLARS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Cash reserve breached: available ${avail_cash:.2f} - "
+                        f"${(cost + fee_total):.2f} < ${MIN_CASH_RESERVE_DOLLARS:.2f}"
+                    ),
+                }
+
+            meta = edge_meta or {}
+            edge_sport = str(meta.get("sport") or "")
+            edge_market_type = str(meta.get("market_type") or "")
+            edge_matchup = str(meta.get("matchup") or "")
+            edge_commence_time = str(meta.get("commence_time") or "")
+            edge_team = str(meta.get("team") or "")
+            edge_source = str(meta.get("book_source") or "")
+
+            eff_fee_per_ct = float(fee_total) / float(contracts_dec)
+            net_edge = float(fair_prob) - float(price) - eff_fee_per_ct
+            expected_ev = (
+                contracts_dec * (Decimal(str(fair_prob)) - price) - fee_total
+            ).quantize(Decimal("0.01"))
+            contracts_out: int | float = (
+                int(contracts_dec)
+                if contracts_dec == contracts_dec.to_integral_value()
+                else float(contracts_dec)
+            )
+
+            if TRADING_MODE == "paper":
+                paper_id = db.record_paper_order(
+                    ticker=ticker,
+                    strategy=db.MM_STRATEGY_NAME,
+                    order_style="maker",
+                    side=norm_side.lower(),
+                    price=f"{price:.2f}",
+                    contracts=contracts_dec,
+                    cost=f"{cost:.2f}",
+                    fair_prob=float(fair_prob),
+                    status="resting",
+                    fee_dollars=fee_str,
+                    sport=edge_sport,
+                    market_type=edge_market_type,
+                    matchup=edge_matchup,
+                    commence_time=edge_commence_time,
+                    team=edge_team,
+                    book_source=edge_source,
+                    kalshi_ask=float(side_ask),
+                    net_edge=round(net_edge, 6),
+                    expected_ev_dollars=f"{expected_ev:.2f}",
+                    post_only=True,
+                )
+                return {
+                    "ok": True,
+                    "mode": "paper",
+                    "side": norm_side,
+                    "style": "maker",
+                    "strategy": db.MM_STRATEGY_NAME,
+                    "status": "resting",
+                    "fee": fee_str,
+                    "price": f"{price:.2f}",
+                    "contracts": contracts_out,
+                    "cost": f"{cost:.2f}",
+                    "order_id": f"PAPER-{paper_id}",
+                }
+
+            if norm_side == "YES":
+                book_side = "bid"
+                book_price = price
+            else:
+                book_side = "ask"
+                book_price = (Decimal("1.00") - price).quantize(Decimal("0.01"))
+
+            payload: dict[str, Any] = {
+                "ticker": ticker,
+                "side": book_side,
+                "count": f"{contracts_dec:.2f}",
+                "price": f"{book_price:.4f}",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross",
+                "post_only": True,
+                "client_order_id": str(uuid.uuid4()),
+            }
+            try:
+                res = self._post_order_with_shard_retry(
+                    ticker, payload, cost + fee_total
+                )
+            except RuntimeError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            order_id = res.get("order_id") or res.get("order", {}).get("order_id")
+            db.record_order(
+                ticker=ticker,
+                env="prod",
+                side=norm_side.lower(),
+                price=f"{price:.2f}",
+                contracts=contracts_dec,
+                cost=f"{cost:.2f}",
+                fair_prob=float(fair_prob),
+                order_id=order_id,
+                strategy=db.MM_STRATEGY_NAME,
+                order_style="maker",
+                fee_dollars=fee_str,
+                sport=edge_sport,
+                market_type=edge_market_type,
+                matchup=edge_matchup,
+                commence_time=edge_commence_time,
+                team=edge_team,
+                book_source=edge_source,
+                kalshi_ask=float(side_ask),
+                net_edge=round(net_edge, 6),
+                expected_ev_dollars=f"{expected_ev:.2f}",
+                post_only=True,
+            )
+            return {
+                "ok": True,
+                "mode": "prod",
+                "side": norm_side,
+                "style": "maker",
+                "strategy": db.MM_STRATEGY_NAME,
+                "status": "open",
+                "fee": fee_str,
+                "price": f"{price:.2f}",
+                "contracts": contracts_out,
+                "cost": f"{cost:.2f}",
+                "order_id": order_id,
+            }
 
     def place_guarded_yes_order(
         self,

@@ -892,6 +892,192 @@ def _build_scalp_vs_hold_rows(settled: list[dict[str, Any]]) -> list[dict[str, A
     return rows
 
 
+def _build_mm_attribution(
+    settled: list[dict[str, Any]],
+    *,
+    min_paper_roundtrips: int = 100,
+) -> dict[str, Any]:
+    """Decompose two-sided MM realized P&L into Paired Spread Capture vs Unpaired Inventory P&L."""
+    mm_items = [
+        x for x in settled if str(x.get("strategy") or "").strip() == db.MM_STRATEGY_NAME
+    ]
+    by_ticker: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in mm_items:
+        by_ticker[str(item.get("ticker") or "")].append(item)
+
+    paired_contracts_total = 0.0
+    unpaired_contracts_total = 0.0
+    paired_pnl_total = 0.0
+    unpaired_pnl_total = 0.0
+    paired_staked_total = 0.0
+    unpaired_staked_total = 0.0
+    paired_fees_total = 0.0
+    unpaired_fees_total = 0.0
+    round_trips = 0
+
+    for _ticker, items in by_ticker.items():
+        yes_legs = [x for x in items if str(x.get("side") or "").upper() == "YES"]
+        no_legs = [x for x in items if str(x.get("side") or "").upper() == "NO"]
+
+        yes_qty = sum(float(x.get("contracts") or 0.0) for x in yes_legs)
+        no_qty = sum(float(x.get("contracts") or 0.0) for x in no_legs)
+        yes_cost = sum(float(x.get("cost") or 0.0) for x in yes_legs)
+        no_cost = sum(float(x.get("cost") or 0.0) for x in no_legs)
+        yes_fee = sum(float(x.get("total_fee") or x.get("fee") or 0.0) for x in yes_legs)
+        no_fee = sum(float(x.get("total_fee") or x.get("fee") or 0.0) for x in no_legs)
+        market_pnl = sum(float(x.get("pnl_float") or 0.0) for x in items)
+
+        is_void = any(
+            str(x.get("settlement_result") or "").upper() == "VOID" for x in items
+        )
+
+        paired_qty = min(yes_qty, no_qty)
+        unpaired_qty = abs(yes_qty - no_qty)
+
+        if paired_qty > 1e-9:
+            yes_unit_cost = yes_cost / yes_qty if yes_qty > 0.0 else 0.0
+            no_unit_cost = no_cost / no_qty if no_qty > 0.0 else 0.0
+            yes_unit_fee = yes_fee / yes_qty if yes_qty > 0.0 else 0.0
+            no_unit_fee = no_fee / no_qty if no_qty > 0.0 else 0.0
+
+            p_staked = paired_qty * (yes_unit_cost + no_unit_cost)
+            p_fees = paired_qty * (yes_unit_fee + no_unit_fee)
+            p_pnl = 0.0 if is_void else (paired_qty * 1.0 - p_staked - p_fees)
+
+            u_pnl = market_pnl - p_pnl
+            u_staked = max(0.0, (yes_cost + no_cost) - p_staked)
+            u_fees = max(0.0, (yes_fee + no_fee) - p_fees)
+
+            paired_contracts_total += paired_qty
+            unpaired_contracts_total += unpaired_qty
+            paired_pnl_total += p_pnl
+            unpaired_pnl_total += u_pnl
+            paired_staked_total += p_staked
+            unpaired_staked_total += u_staked
+            paired_fees_total += p_fees
+            unpaired_fees_total += u_fees
+            round_trips += min(len(yes_legs), len(no_legs))
+        else:
+            unpaired_contracts_total += unpaired_qty
+            unpaired_pnl_total += market_pnl
+            unpaired_staked_total += yes_cost + no_cost
+            unpaired_fees_total += yes_fee + no_fee
+
+    total_pnl = round(paired_pnl_total + unpaired_pnl_total, 2)
+    paired_pnl_r = round(paired_pnl_total, 2)
+    unpaired_pnl_r = round(unpaired_pnl_total, 2)
+    total_staked = round(paired_staked_total + unpaired_staked_total, 2)
+    total_fees = round(paired_fees_total + unpaired_fees_total, 2)
+
+    paired_roi = (
+        round((paired_pnl_total / paired_staked_total) * 100.0, 1)
+        if paired_staked_total > 0.0
+        else None
+    )
+    unpaired_roi = (
+        round((unpaired_pnl_total / unpaired_staked_total) * 100.0, 1)
+        if unpaired_staked_total > 0.0
+        else None
+    )
+    total_roi = (
+        round((total_pnl / total_staked) * 100.0, 1) if total_staked > 0.0 else None
+    )
+
+    req_rt = max(1, int(min_paper_roundtrips))
+    gate_passed = (
+        round_trips >= req_rt and total_pnl > 0.0 and paired_pnl_r > 0.0
+    )
+
+    rows = [
+        {
+            "key": "paired",
+            "label": "Paired Spread Capture",
+            "contracts": round(paired_contracts_total, 2),
+            "round_trips": round_trips,
+            "staked": f"{paired_staked_total:.2f}",
+            "fees": f"{paired_fees_total:.2f}",
+            "pnl": f"{paired_pnl_r:+.2f}",
+            "pnl_float": paired_pnl_r,
+            "pnl_positive": paired_pnl_r >= 0.0,
+            "roi_pct": paired_roi,
+        },
+        {
+            "key": "unpaired",
+            "label": "Unpaired / Skewed Inventory",
+            "contracts": round(unpaired_contracts_total, 2),
+            "round_trips": 0,
+            "staked": f"{unpaired_staked_total:.2f}",
+            "fees": f"{unpaired_fees_total:.2f}",
+            "pnl": f"{unpaired_pnl_r:+.2f}",
+            "pnl_float": unpaired_pnl_r,
+            "pnl_positive": unpaired_pnl_r >= 0.0,
+            "roi_pct": unpaired_roi,
+        },
+        {
+            "key": "total",
+            "label": "Total Two-Sided MM",
+            "contracts": round(paired_contracts_total + unpaired_contracts_total, 2),
+            "round_trips": round_trips,
+            "staked": f"{total_staked:.2f}",
+            "fees": f"{total_fees:.2f}",
+            "pnl": f"{total_pnl:+.2f}",
+            "pnl_float": total_pnl,
+            "pnl_positive": total_pnl >= 0.0,
+            "roi_pct": total_roi,
+        },
+    ]
+
+    return {
+        "total_trades": len(mm_items),
+        "markets_count": len(by_ticker),
+        "round_trips": round_trips,
+        "paired_contracts": round(paired_contracts_total, 2),
+        "unpaired_contracts": round(unpaired_contracts_total, 2),
+        "paired_pnl": f"{paired_pnl_r:+.2f}",
+        "paired_pnl_float": paired_pnl_r,
+        "paired_pnl_positive": paired_pnl_r >= 0.0,
+        "unpaired_pnl": f"{unpaired_pnl_r:+.2f}",
+        "unpaired_pnl_float": unpaired_pnl_r,
+        "unpaired_pnl_positive": unpaired_pnl_r >= 0.0,
+        "total_pnl": f"{total_pnl:+.2f}",
+        "total_pnl_float": total_pnl,
+        "total_pnl_positive": total_pnl >= 0.0,
+        "total_staked": f"{total_staked:.2f}",
+        "total_fees": f"{total_fees:.2f}",
+        "roi_pct": total_roi,
+        "go_live_gate": {
+            "required_roundtrips": req_rt,
+            "completed_roundtrips": round_trips,
+            "net_positive": total_pnl > 0.0 and paired_pnl_r > 0.0,
+            "passed": gate_passed,
+            "total_pnl": f"{total_pnl:+.2f}",
+            "paired_pnl": f"{paired_pnl_r:+.2f}",
+        },
+        "rows": rows,
+    }
+
+
+def get_mm_paper_go_live_status(
+    *, min_roundtrips: int | None = None
+) -> dict[str, Any]:
+    """Evaluate mandatory paper go-live gate (>= 100 positive paper MM round-trips)."""
+    from spread import kalshi as kalshi_mod
+
+    req = (
+        int(kalshi_mod.MM_MIN_PAPER_ROUNDTRIPS)
+        if min_roundtrips is None
+        else int(min_roundtrips)
+    )
+    paper_items = db.get_trade_history("paper", date_range="all", limit=50000)
+    settled = [
+        x
+        for x in paper_items
+        if x["status"] in ("closed", "settled") and x["pnl_float"] is not None
+    ]
+    attr = _build_mm_attribution(settled, min_paper_roundtrips=req)
+    return dict(attr["go_live_gate"])
+
+
 def _build_proof_report(
     all_items: list[dict[str, Any]],
     *,
@@ -1450,6 +1636,7 @@ def _build_proof_report(
         "source_depth_rows": source_depth_rows,
         "execution_rows": execution_rows,
         "scalp_vs_hold": scalp_vs_hold,
+        "mm_attribution": _build_mm_attribution(settled),
         "readiness": {
             "criteria": criteria,
             "passed_count": passed_count,

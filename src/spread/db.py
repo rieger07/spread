@@ -1459,6 +1459,233 @@ def get_active_buy_order_for_ticker(
         ).fetchone()
 
 
+MM_STRATEGY_NAME = "mm_twosided"
+
+
+def has_non_mm_active_exposure(mode: str, ticker: str) -> bool:
+    """Return True if a non-MM directional/pair order or position is active on ticker."""
+    with get_conn() as conn:
+        if mode == "paper":
+            row = conn.execute(
+                """
+                SELECT 1 FROM paper_orders
+                WHERE kalshi_ticker = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status IN ('resting', 'filled')
+                  AND COALESCE(strategy, '') != ?
+                LIMIT 1
+                """,
+                (ticker, MM_STRATEGY_NAME),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT 1 FROM orders
+                WHERE env = 'prod'
+                  AND kalshi_ticker = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND COALESCE(status, 'open') IN ('open', 'filled')
+                  AND COALESCE(strategy, '') != ?
+                LIMIT 1
+                """,
+                (ticker, MM_STRATEGY_NAME),
+            ).fetchone()
+    return row is not None
+
+
+def get_resting_mm_orders(
+    mode: str, ticker: str | None = None
+) -> list[sqlite3.Row]:
+    """Return all resting/open two-sided MM buy quotes for paper or prod."""
+    with get_conn() as conn:
+        if mode == "paper":
+            query = (
+                "SELECT * FROM paper_orders "
+                "WHERE status = 'resting' "
+                "AND COALESCE(order_action, 'buy') = 'buy' "
+                "AND strategy = ?"
+            )
+            params: list[Any] = [MM_STRATEGY_NAME]
+        else:
+            query = (
+                "SELECT * FROM orders "
+                "WHERE env = 'prod' "
+                "AND COALESCE(status, 'open') = 'open' "
+                "AND COALESCE(order_action, 'buy') = 'buy' "
+                "AND strategy = ?"
+            )
+            params = [MM_STRATEGY_NAME]
+        if ticker is not None:
+            query += " AND kalshi_ticker = ?"
+            params.append(ticker)
+        query += " ORDER BY id DESC"
+        return conn.execute(query, params).fetchall()
+
+
+def get_active_mm_tickers(mode: str) -> list[str]:
+    """Return sorted distinct tickers with active resting or filled MM orders."""
+    with get_conn() as conn:
+        if mode == "paper":
+            rows = conn.execute(
+                """
+                SELECT DISTINCT kalshi_ticker FROM paper_orders
+                WHERE strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status IN ('resting', 'filled')
+                ORDER BY kalshi_ticker ASC
+                """,
+                (MM_STRATEGY_NAME,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT kalshi_ticker FROM orders
+                WHERE env = 'prod'
+                  AND strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND COALESCE(status, 'open') IN ('open', 'filled')
+                ORDER BY kalshi_ticker ASC
+                """,
+                (MM_STRATEGY_NAME,),
+            ).fetchall()
+    return [str(r["kalshi_ticker"]) for r in rows if r["kalshi_ticker"]]
+
+
+def get_mm_inventory(mode: str, ticker: str) -> dict[str, Any]:
+    """Summarize filled & resting two-sided MM inventory and exposure for a ticker."""
+    with get_conn() as conn:
+        if mode == "paper":
+            rows = conn.execute(
+                """
+                SELECT * FROM paper_orders
+                WHERE kalshi_ticker = ?
+                  AND strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status IN ('resting', 'filled')
+                ORDER BY id ASC
+                """,
+                (ticker, MM_STRATEGY_NAME),
+            ).fetchall()
+            resting_status = "resting"
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE env = 'prod'
+                  AND kalshi_ticker = ?
+                  AND strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND COALESCE(status, 'open') IN ('open', 'filled')
+                ORDER BY id ASC
+                """,
+                (ticker, MM_STRATEGY_NAME),
+            ).fetchall()
+            resting_status = "open"
+
+    yes_qty = Decimal("0.00")
+    no_qty = Decimal("0.00")
+    yes_cost = Decimal("0.00")
+    no_cost = Decimal("0.00")
+    resting_yes_qty = Decimal("0.00")
+    resting_no_qty = Decimal("0.00")
+    resting_yes_orders: list[dict[str, Any]] = []
+    resting_no_orders: list[dict[str, Any]] = []
+    total_exposure = Decimal("0.00")
+
+    for r in rows:
+        side = str(r["side"] or "YES").strip().upper()
+        status = str(r["status"] or resting_status).strip().lower()
+        qty = _parse_contracts(r["contracts"])
+        cost = Decimal(str(r["cost_dollars"] or "0.00"))
+        price = Decimal(str(r["price_dollars"] or "0.00")).quantize(Decimal("0.01"))
+        total_exposure += cost
+
+        if status == "filled":
+            if side == "YES":
+                yes_qty += qty
+                yes_cost += cost
+            elif side == "NO":
+                no_qty += qty
+                no_cost += cost
+        elif status == resting_status:
+            oid = str(r["id"]) if mode == "paper" else str(r["kalshi_order_id"] or "")
+            entry = {
+                "order_id": oid,
+                "side": side,
+                "price": price,
+                "contracts": qty,
+                "cost": cost,
+            }
+            if side == "YES":
+                resting_yes_qty += qty
+                resting_yes_orders.append(entry)
+            elif side == "NO":
+                resting_no_qty += qty
+                resting_no_orders.append(entry)
+
+    avg_yes = (
+        (yes_cost / yes_qty).quantize(Decimal("0.0001"))
+        if yes_qty > Decimal("0")
+        else None
+    )
+    avg_no = (
+        (no_cost / no_qty).quantize(Decimal("0.0001"))
+        if no_qty > Decimal("0")
+        else None
+    )
+
+    return {
+        "ticker": ticker,
+        "yes_contracts": yes_qty.quantize(Decimal("0.01")),
+        "no_contracts": no_qty.quantize(Decimal("0.01")),
+        "avg_yes_entry": avg_yes,
+        "avg_no_entry": avg_no,
+        "resting_yes_contracts": resting_yes_qty.quantize(Decimal("0.01")),
+        "resting_no_contracts": resting_no_qty.quantize(Decimal("0.01")),
+        "resting_yes_orders": resting_yes_orders,
+        "resting_no_orders": resting_no_orders,
+        "total_exposure_dollars": total_exposure.quantize(Decimal("0.01")),
+    }
+
+
+def get_mm_daily_realized_pnl(
+    mode: str, *, utc_date: str | None = None
+) -> Decimal:
+    """Return UTC-day realized P&L across settled/closed mm_twosided orders."""
+    today_prefix = utc_date or datetime.now(UTC).strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        if mode == "paper":
+            rows = conn.execute(
+                """
+                SELECT settled_pnl_dollars FROM paper_orders
+                WHERE strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status IN ('settled', 'closed')
+                  AND settled_pnl_dollars IS NOT NULL
+                  AND COALESCE(settled_at, created_at) LIKE ?
+                """,
+                (MM_STRATEGY_NAME, f"{today_prefix}%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT settled_pnl_dollars FROM orders
+                WHERE env = 'prod'
+                  AND strategy = ?
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND COALESCE(status, 'open') IN ('settled', 'closed')
+                  AND settled_pnl_dollars IS NOT NULL
+                  AND COALESCE(settled_at, created_at) LIKE ?
+                """,
+                (MM_STRATEGY_NAME, f"{today_prefix}%"),
+            ).fetchall()
+    total = sum(
+        (Decimal(str(r["settled_pnl_dollars"])) for r in rows),
+        Decimal("0.00"),
+    )
+    return total.quantize(Decimal("0.01"))
+
+
 def amend_paper_order(
     order_id: int,
     price: str,

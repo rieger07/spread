@@ -232,7 +232,12 @@ def settle_paper_markets(
     batch_fetcher: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, int]:
     """Check Kalshi market statuses for active paper orders, fill crosses, and settle outcomes."""
+    from spread import kalshi as kalshi_mod
+    from spread.quoter import mm_engine
+
     canceled_count = cancel_prestart_resting_exits("paper")
+    if kalshi_mod.MM_ENABLED:
+        canceled_count += mm_engine.cancel_prestart_mm_quotes("paper")
     active = db.get_paper_orders(("resting",)) + db.get_paper_orders(
         ("filled",), order_action="buy"
     )

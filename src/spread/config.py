@@ -191,6 +191,20 @@ class Settings:
     scalp_min_profit_cents: int
     scalp_cancel_before_start_mins: int
 
+    mm_enabled: bool
+    mm_min_width_cents: int
+    mm_safety_buffer_cents: int
+    mm_target_margin_cents: int
+    mm_max_market_dollars: Decimal
+    mm_quote_dollars: Decimal
+    mm_max_concurrent_markets: int
+    mm_toxic_jump_cents: int
+    mm_cutoff_mins: int
+    mm_max_daily_loss: Decimal
+    mm_fair_max_age_mins: int
+    mm_min_paper_roundtrips: int
+    mm_whitelist: tuple[str, ...]
+
     def validate_startup(self) -> list[str]:
         """Run startup consistency checks.
 
@@ -245,6 +259,16 @@ class Settings:
         if self.auto_scalp_enabled and self.trading_mode == "prod":
             warnings.append(
                 "SPREAD_AUTO_SCALP_ENABLED=true in prod: post-only take-profit sells will rest automatically on sharp-anchored fills."
+            )
+
+        if self.mm_enabled and self.trading_mode == "prod":
+            warnings.append(
+                "SPREAD_MM_ENABLED=true in prod: two-sided quoting requires passing the paper go-live gate and active WS kill-switches."
+            )
+
+        if self.mm_quote_dollars > self.mm_max_market_dollars:
+            warnings.append(
+                f"SPREAD_MM_QUOTE_DOLLARS ({self.mm_quote_dollars}) exceeds SPREAD_MM_MAX_MARKET_DOLLARS ({self.mm_max_market_dollars})."
             )
 
         return warnings
@@ -482,6 +506,88 @@ def load_settings(
         max_value=1440,
     )
 
+    mm_enabled = _parse_bool(source.get("SPREAD_MM_ENABLED"), False)
+    mm_min_width_cents = _parse_int(
+        source.get("SPREAD_MM_MIN_WIDTH_CENTS"),
+        "SPREAD_MM_MIN_WIDTH_CENTS",
+        6,
+        min_value=2,
+        max_value=50,
+    )
+    mm_safety_buffer_cents = _parse_int(
+        source.get("SPREAD_MM_SAFETY_BUFFER_CENTS"),
+        "SPREAD_MM_SAFETY_BUFFER_CENTS",
+        2,
+        min_value=0,
+        max_value=25,
+    )
+    mm_target_margin_cents = _parse_int(
+        source.get("SPREAD_MM_TARGET_MARGIN_CENTS"),
+        "SPREAD_MM_TARGET_MARGIN_CENTS",
+        2,
+        min_value=1,
+        max_value=25,
+    )
+    mm_max_market_dollars = _parse_decimal(
+        source.get("SPREAD_MM_MAX_MARKET_DOLLARS"),
+        "SPREAD_MM_MAX_MARKET_DOLLARS",
+        "5.00",
+        strictly_positive=True,
+    )
+    mm_quote_dollars = _parse_decimal(
+        source.get("SPREAD_MM_QUOTE_DOLLARS"),
+        "SPREAD_MM_QUOTE_DOLLARS",
+        "2.00",
+        strictly_positive=True,
+    )
+    mm_max_concurrent_markets = _parse_int(
+        source.get("SPREAD_MM_MAX_CONCURRENT_MARKETS"),
+        "SPREAD_MM_MAX_CONCURRENT_MARKETS",
+        3,
+        min_value=1,
+        max_value=50,
+    )
+    mm_toxic_jump_cents = _parse_int(
+        source.get("SPREAD_MM_TOXIC_JUMP_CENTS"),
+        "SPREAD_MM_TOXIC_JUMP_CENTS",
+        5,
+        min_value=1,
+        max_value=50,
+    )
+    mm_cutoff_mins = _parse_int(
+        source.get("SPREAD_MM_CUTOFF_MINS"),
+        "SPREAD_MM_CUTOFF_MINS",
+        15,
+        min_value=1,
+        max_value=1440,
+    )
+    mm_max_daily_loss = _parse_decimal(
+        source.get("SPREAD_MM_MAX_DAILY_LOSS"),
+        "SPREAD_MM_MAX_DAILY_LOSS",
+        "5.00",
+        strictly_positive=True,
+    )
+    mm_fair_max_age_mins = _parse_int(
+        source.get("SPREAD_MM_FAIR_MAX_AGE_MINS"),
+        "SPREAD_MM_FAIR_MAX_AGE_MINS",
+        30,
+        min_value=1,
+        max_value=1440,
+    )
+    mm_min_paper_roundtrips = _parse_int(
+        source.get("SPREAD_MM_MIN_PAPER_ROUNDTRIPS"),
+        "SPREAD_MM_MIN_PAPER_ROUNDTRIPS",
+        100,
+        min_value=1,
+        max_value=10000,
+    )
+    raw_mm_whitelist = (source.get("SPREAD_MM_WHITELIST") or "").strip()
+    mm_whitelist = tuple(
+        item.strip().upper()
+        for item in raw_mm_whitelist.split(",")
+        if item.strip()
+    )
+
     return Settings(
         trading_mode=trading_mode,
         db_path=db_path,
@@ -531,6 +637,19 @@ def load_settings(
         auto_scalp_enabled=auto_scalp_enabled,
         scalp_min_profit_cents=scalp_min_profit_cents,
         scalp_cancel_before_start_mins=scalp_cancel_before_start_mins,
+        mm_enabled=mm_enabled,
+        mm_min_width_cents=mm_min_width_cents,
+        mm_safety_buffer_cents=mm_safety_buffer_cents,
+        mm_target_margin_cents=mm_target_margin_cents,
+        mm_max_market_dollars=mm_max_market_dollars,
+        mm_quote_dollars=mm_quote_dollars,
+        mm_max_concurrent_markets=mm_max_concurrent_markets,
+        mm_toxic_jump_cents=mm_toxic_jump_cents,
+        mm_cutoff_mins=mm_cutoff_mins,
+        mm_max_daily_loss=mm_max_daily_loss,
+        mm_fair_max_age_mins=mm_fair_max_age_mins,
+        mm_min_paper_roundtrips=mm_min_paper_roundtrips,
+        mm_whitelist=mm_whitelist,
     )
 
 

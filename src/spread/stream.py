@@ -13,6 +13,7 @@ from spread import kalshi as kalshi_mod
 from spread.alerts import alert_manager
 from spread.config import settings
 from spread.kalshi import _parse_order_price_dollars, kalshi_client
+from spread.quoter import mm_engine
 from spread.strategy import format_contracts, format_fee_dollars
 
 logger = logging.getLogger("spread.stream")
@@ -166,6 +167,9 @@ def _watched_tickers() -> list[str]:
     if kalshi_mod.TRADING_MODE == "prod":
         tickers.update(kalshi_client.get_cached_prod_position_tickers())
 
+    if kalshi_mod.MM_ENABLED:
+        tickers.update(mm_engine.get_eligible_mm_tickers(kalshi_mod.TRADING_MODE))
+
     return sorted(tickers)
 
 
@@ -270,6 +274,13 @@ async def _process_ws_payload(
             if kalshi_mod.AUTO_SCALP_ENABLED and kalshi_mod.SCALP_CANCEL_BEFORE_START_MINS > 0:
                 await asyncio.to_thread(
                     paper.cancel_prestart_resting_exits, kalshi_mod.TRADING_MODE
+                )
+            if kalshi_mod.MM_ENABLED:
+                await asyncio.to_thread(
+                    mm_engine.on_ticker_update,
+                    ticker,
+                    final_bid,
+                    final_ask,
                 )
         return ticker_sid
 
@@ -395,6 +406,19 @@ async def _process_ws_payload(
                 "prod",
                 prod_order_id=str(order_id),
             )
+            if (
+                kalshi_mod.MM_ENABLED
+                and local_row is not None
+                and str(local_row["strategy"] or "").strip() == db.MM_STRATEGY_NAME
+                and fill_ticker
+            ):
+                snap = await asyncio.to_thread(db.get_kalshi_quote, fill_ticker)
+                await asyncio.to_thread(
+                    mm_engine.on_ticker_update,
+                    fill_ticker,
+                    _parse_dollars(snap.get("bid")),
+                    _parse_dollars(snap.get("ask")),
+                )
 
     return ticker_sid
 
@@ -445,6 +469,15 @@ class StreamController:
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         except TimeoutError:
+                            if kalshi_mod.MM_ENABLED:
+                                await asyncio.to_thread(
+                                    mm_engine.cancel_prestart_mm_quotes,
+                                    kalshi_mod.TRADING_MODE,
+                                )
+                                await asyncio.to_thread(
+                                    mm_engine.check_daily_loss_kill_switch,
+                                    kalshi_mod.TRADING_MODE,
+                                )
                             continue
 
                         payload = json.loads(raw)
@@ -453,6 +486,10 @@ class StreamController:
                 raise
             except Exception as exc:
                 logger.warning("Kalshi WS disconnected (%s); reconnecting in 5s", exc)
+                if kalshi_mod.MM_ENABLED:
+                    await asyncio.to_thread(
+                        mm_engine.on_ws_disconnect, kalshi_mod.TRADING_MODE
+                    )
                 await asyncio.sleep(5)
 
     def start(self) -> None:
