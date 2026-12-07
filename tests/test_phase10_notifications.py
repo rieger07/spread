@@ -267,8 +267,23 @@ class Phase10NotificationsTests(unittest.TestCase):
         self.assertEqual(wh["priority"], "high")
         self.assertEqual(wh["category"], "system")
 
-        # Quiet hours overnight wrap (23:00-07:00 ET) suppresses low/default, allows high/urgent
+        # Quiet hours default to UTC (23:00-07:00 UTC suppresses low/default, allows high/urgent)
         alerts.ALERT_QUIET_HOURS = "23:00-07:00"
+        utc_night = datetime(2026, 6, 15, 1, 30, tzinfo=UTC)  # 01:30 UTC (21:30 EDT)
+        utc_day = datetime(2026, 6, 15, 16, 30, tzinfo=UTC)  # 16:30 UTC (12:30 EDT)
+        r_utc_low = alerts.alert_manager.send(
+            "settlement", "Settled", "Won", priority="low", now=utc_night, http_client=client
+        )
+        self.assertFalse(r_utc_low["sent"])
+        self.assertEqual(r_utc_low["reason"], "quiet_hours")
+        self.assertTrue(
+            alerts.alert_manager.send(
+                "settlement", "Settled", "Won", priority="low", now=utc_day, http_client=client
+            )["sent"]
+        )
+
+        # Quiet hours follow configured display_timezone (America/New_York: 04:30Z == 00:30 EDT)
+        db.set_app_setting("display_timezone", "America/New_York")
         et_midnight_utc = datetime(2026, 6, 15, 4, 30, tzinfo=UTC)  # 00:30 EDT
         et_noon_utc = datetime(2026, 6, 15, 16, 30, tzinfo=UTC)  # 12:30 EDT
         r_low = alerts.alert_manager.send(
@@ -294,6 +309,13 @@ class Phase10NotificationsTests(unittest.TestCase):
                 "edge", "Edge", "Body", priority="default", now=et_noon_utc, http_client=client
             )["sent"]
         )
+
+        # Switching timezone shifts the quiet window (2026-06-15T16:30Z == 09:30 PDT, 2026-06-16T01:30 JST)
+        db.set_app_setting("display_timezone", "America/Los_Angeles")
+        self.assertTrue(alerts.alert_manager.is_quiet_hours(now=et_noon_utc))
+        db.set_app_setting("display_timezone", "Asia/Tokyo")
+        self.assertFalse(alerts.alert_manager.is_quiet_hours(now=et_noon_utc))
+        db.set_app_setting("display_timezone", "UTC")
 
     def test_category_toggles_and_sqlite_preference_persistence(self) -> None:
         captured: list[tuple[str, dict[str, str], bytes]] = []

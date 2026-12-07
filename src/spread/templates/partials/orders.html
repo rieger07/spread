@@ -13,7 +13,9 @@
 <div class="space-y-3">
     {% for so in strategy_orders %}
     {% if so.is_multi_leg %}
-    <div data-strat-order-key="{{ so.strategy_key }}" class="bg-zinc-900 border {{ 'border-emerald-700/80' if so.is_locked_arb else 'border-indigo-800/70' }} rounded-xl p-3.5 text-xs">
+    {% set base_border = 'border-emerald-700/80' if so.is_locked_arb else 'border-indigo-800/70' %}
+    {% set card_border = 'border-emerald-700/80' if (so.is_locked_arb or (so.live_score and so.live_score.state == 'in')) else base_border %}
+    <div data-strat-order-key="{{ so.strategy_key }}" data-base-border="{{ base_border }}" class="bg-zinc-900 border {{ card_border }} rounded-xl p-3.5 text-xs">
         <div class="flex items-start justify-between gap-2 mb-2.5">
             <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -30,6 +32,9 @@
                     {% if so.matchup %}
                     <span>{{ so.matchup }}</span>
                     {% endif %}
+                    {% if so.commence_display and not so.live_score %}
+                    <span data-commence-display>{{ so.commence_display }}</span>
+                    {% endif %}
                     <span class="px-1.5 py-0.5 rounded text-[10px] bg-sky-950/70 text-sky-200 border border-sky-800">RESTING</span>
                     <span class="px-1.5 py-0.5 rounded text-[10px] bg-zinc-800/80 text-zinc-300">Θ {{ so.lockup_display }}</span>
                     {% if so.is_delta_neutral %}
@@ -43,6 +48,23 @@
                     ${{ so.gross_cost_per_ct }}/ct · Floor ${{ so.floor_payout }}
                 </div>
             </div>
+        </div>
+
+        {% set ls = so.live_score %}
+        {% set ls_state = ls.state if ls else '' %}
+        <div data-order-score-wrap {% if not ls %}style="display:none"{% endif %}
+            class="my-2.5 px-2.5 py-1.5 rounded-lg bg-zinc-950/80 border {{ 'border-emerald-800/70' if ls_state == 'in' else 'border-zinc-800' }} flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span data-score-badge
+                    class="px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if ls_state == 'in' else ('bg-zinc-800 text-zinc-300 border border-zinc-700' if ls_state == 'post' else 'bg-sky-950/70 text-sky-300 border border-sky-800') }}">
+                    {{ ls.status_label if ls else '' }}
+                </span>
+                <span data-score-line class="font-semibold text-zinc-100">{{ ls.score_line if ls else '' }}</span>
+                <span data-score-detail class="text-zinc-300">{{ ls.detail_display if ls else '' }}</span>
+            </div>
+            <span data-score-meta {% if not (ls and ls.meta_display) %}style="display:none"{% endif %} class="text-zinc-400">
+                {{ ls.meta_display if ls else '' }}
+            </span>
         </div>
 
         <div class="grid grid-cols-4 gap-2 my-2.5 bg-zinc-950/60 rounded-lg p-2.5 font-mono text-[11px]">
@@ -173,7 +195,8 @@
     </div>
     {% else %}
     {% set o = so.legs[0] %}
-    <div data-order-id="{{ o.id }}" class="bg-zinc-900 border border-zinc-800 rounded-xl p-3.5 text-xs">
+    {% set card_border = 'border-emerald-700/80' if (o.live_score and o.live_score.state == 'in') else 'border-zinc-800' %}
+    <div data-order-id="{{ o.id }}" data-base-border="border-zinc-800" class="bg-zinc-900 border {{ card_border }} rounded-xl p-3.5 text-xs">
         <div class="flex items-start justify-between gap-2 mb-2.5">
             <div>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -194,6 +217,9 @@
                     {% if o.matchup %}
                     <span class="text-zinc-400">{{ o.matchup }}</span>
                     {% endif %}
+                    {% if o.commence_display and not o.live_score %}
+                    <span data-commence-display class="text-[11px] font-mono text-zinc-400">{{ o.commence_display }}</span>
+                    {% endif %}
                     <a href="{{ o.kalshi_url }}" target="_blank" rel="noopener noreferrer"
                         class="font-mono text-[11px] text-indigo-300 hover:text-indigo-200 underline decoration-indigo-500/40 underline-offset-2">
                         {{ o.ticker }} ↗
@@ -206,6 +232,23 @@
                     <strong data-order-ask class="text-zinc-200">{{ o.ask_cents }}</strong>
                 </div>
             </div>
+        </div>
+
+        {% set ls = o.live_score %}
+        {% set ls_state = ls.state if ls else '' %}
+        <div data-order-score-wrap {% if not ls %}style="display:none"{% endif %}
+            class="my-2.5 px-2.5 py-1.5 rounded-lg bg-zinc-950/80 border {{ 'border-emerald-800/70' if ls_state == 'in' else 'border-zinc-800' }} flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span data-score-badge
+                    class="px-1.5 py-0.5 rounded text-[10px] font-semibold {{ 'bg-emerald-950 text-emerald-300 border border-emerald-700' if ls_state == 'in' else ('bg-zinc-800 text-zinc-300 border border-zinc-700' if ls_state == 'post' else 'bg-sky-950/70 text-sky-300 border border-sky-800') }}">
+                    {{ ls.status_label if ls else '' }}
+                </span>
+                <span data-score-line class="font-semibold text-zinc-100">{{ ls.score_line if ls else '' }}</span>
+                <span data-score-detail class="text-zinc-300">{{ ls.detail_display if ls else '' }}</span>
+            </div>
+            <span data-score-meta {% if not (ls and ls.meta_display) %}style="display:none"{% endif %} class="text-zinc-400">
+                {{ ls.meta_display if ls else '' }}
+            </span>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">

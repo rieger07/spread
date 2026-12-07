@@ -2,6 +2,7 @@ FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    TZ="UTC" \
     UV_LINK_MODE=copy
 
 WORKDIR /app

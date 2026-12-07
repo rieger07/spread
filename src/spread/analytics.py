@@ -1402,10 +1402,12 @@ def _build_proof_report(
                 }
             )
 
-    # Monthly ledger
+    # Monthly ledger (grouped strictly by UTC month)
     by_month: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for x in settled:
-        m_key = str((x.get("settled_at") or x.get("created_at") or "")[:7])
+        raw_ts = x.get("settled_at") or x.get("created_at") or ""
+        dt_utc = _parse_iso_dt(raw_ts)
+        m_key = dt_utc.astimezone(UTC).strftime("%Y-%m") if dt_utc is not None else str(raw_ts)[:7]
         if len(m_key) == 7:
             by_month[m_key].append(x)
     monthly_ledger: list[dict[str, Any]] = []

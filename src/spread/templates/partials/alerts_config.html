@@ -109,8 +109,8 @@
         </div>
         <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs">
             <div>
-                <div class="text-zinc-300 text-[11px]">Quiet Hours (ET, HH:MM-HH:MM)</div>
-                <div class="text-[10px] text-zinc-500">Suppresses low/default overnight; high/urgent still deliver</div>
+                <div class="text-zinc-300 text-[11px]">Quiet Hours ({{ display_timezone_abbr or 'UTC' }}, HH:MM-HH:MM)</div>
+                <div class="text-[10px] text-zinc-500">Uses App Settings timezone · suppresses low/default overnight</div>
             </div>
             <input type="text" name="quiet_hours" value="{{ quiet_hours }}" placeholder="23:00-07:00"
                 class="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />

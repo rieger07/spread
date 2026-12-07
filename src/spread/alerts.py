@@ -7,17 +7,15 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
 from spread import db
 from spread.config import settings, validate_quiet_hours
 from spread.strategy import STRATEGIES, kalshi_fee_per_contract
+from spread.time_utils import get_display_timezone_name, get_timezone_abbr, get_zoneinfo
 
 logger = logging.getLogger(__name__)
-
-LOCAL_TZ = ZoneInfo("America/New_York")
 
 ALERTS_ENABLED = settings.alerts_enabled
 ALERT_PROVIDER = settings.alert_provider
@@ -330,7 +328,11 @@ class AlertManager:
         )
 
     def is_quiet_hours(
-        self, *, now: datetime | None = None, prefs: dict[str, str] | None = None
+        self,
+        *,
+        now: datetime | None = None,
+        prefs: dict[str, str] | None = None,
+        tz_name: str | None = None,
     ) -> bool:
         raw = self.get_quiet_hours(prefs=prefs)
         if not raw:
@@ -352,7 +354,8 @@ class AlertManager:
         ref = now or datetime.now(UTC)
         if ref.tzinfo is None:
             ref = ref.replace(tzinfo=UTC)
-        local_dt = ref.astimezone(LOCAL_TZ)
+        tz = get_zoneinfo(tz_name if tz_name is not None else get_display_timezone_name())
+        local_dt = ref.astimezone(tz)
         cur_mins = local_dt.hour * 60 + local_dt.minute
         if start_mins < end_mins:
             return start_mins <= cur_mins < end_mins
@@ -361,6 +364,7 @@ class AlertManager:
     def status(self) -> dict[str, Any]:
         cfg = self.provider_config()
         prefs = db.get_alert_preferences()
+        tz_name = get_display_timezone_name()
         enabled_cats = sum(
             1 for cat in ALERT_CATEGORIES if self.category_enabled(cat["key"], prefs=prefs)
         )
@@ -370,6 +374,8 @@ class AlertManager:
             "provider": cfg["provider"],
             "min_edge_pct": round(self.get_min_edge(prefs=prefs) * 100.0, 1),
             "quiet_hours": self.get_quiet_hours(prefs=prefs),
+            "display_timezone": tz_name,
+            "display_timezone_abbr": get_timezone_abbr(tz_name),
             "enabled_categories_count": enabled_cats,
             "total_categories_count": len(ALERT_CATEGORIES),
             "last_sent_at": self.last_sent_at,
@@ -378,6 +384,7 @@ class AlertManager:
 
     def preferences_context(self) -> dict[str, Any]:
         prefs = db.get_alert_preferences()
+        tz_name = get_display_timezone_name()
         categories = [
             {
                 **cat,
@@ -398,6 +405,8 @@ class AlertManager:
                 self.get_pair_max_lockup_hours(prefs=prefs), 1
             ),
             "quiet_hours": self.get_quiet_hours(prefs=prefs),
+            "display_timezone": tz_name,
+            "display_timezone_abbr": get_timezone_abbr(tz_name),
             "categories": categories,
             "status": self.status(),
         }

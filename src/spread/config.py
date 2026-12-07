@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from spread.time_utils import validate_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +193,8 @@ class Settings:
     host: str
     port: int
     log_level: str
+    display_timezone: str
+    live_scores_enabled: bool
 
     backup_dir: Path
     backup_retain: int
@@ -462,6 +467,8 @@ def load_settings(
         raise ValueError(
             f"Unsupported LOG_LEVEL: {raw_log_level!r}; expected one of {sorted(VALID_LOG_LEVELS)}"
         )
+    display_timezone = validate_timezone(source.get("SPREAD_DISPLAY_TIMEZONE"))
+    live_scores_enabled = _parse_bool(source.get("SPREAD_LIVE_SCORES_ENABLED"), True)
 
     backup_dir = Path((source.get("SPREAD_BACKUP_DIR") or "backups").strip())
     backup_retain = _parse_int(
@@ -747,6 +754,8 @@ def load_settings(
         host=host,
         port=port,
         log_level=raw_log_level,
+        display_timezone=display_timezone,
+        live_scores_enabled=live_scores_enabled,
         backup_dir=backup_dir,
         backup_retain=backup_retain,
         alerts_enabled=alerts_enabled,
@@ -802,22 +811,33 @@ def load_settings(
     )
 
 
+class _UtcFormatter(logging.Formatter):
+    """Format log record timestamps strictly in UTC."""
+
+    converter = staticmethod(time.gmtime)
+
+
 def configure_logging(level: str | None = None) -> logging.Logger:
-    """Configure clean application logging without leaking noisy client debug logs."""
+    """Configure clean application logging in UTC without leaking noisy client debug logs."""
     resolved = (level or settings.log_level or "INFO").strip().upper()
     if resolved not in VALID_LOG_LEVELS:
         resolved = "INFO"
 
     numeric = getattr(logging, resolved, logging.INFO)
-    fmt = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+    fmt = "%(asctime)sZ %(levelname)s [%(name)s] %(message)s"
+    datefmt = "%Y-%m-%dT%H:%M:%S"
+    formatter = _UtcFormatter(fmt, datefmt=datefmt)
 
     root = logging.getLogger()
     if not root.handlers:
-        logging.basicConfig(level=numeric, format=fmt)
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root.setLevel(numeric)
+        root.addHandler(stream_handler)
     else:
         root.setLevel(numeric)
-        for handler in root.handlers:
-            handler.setFormatter(logging.Formatter(fmt))
+        for existing_handler in root.handlers:
+            existing_handler.setFormatter(formatter)
 
     spread_logger = logging.getLogger("spread")
     spread_logger.setLevel(numeric)

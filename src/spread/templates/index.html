@@ -27,6 +27,9 @@
                         {% endwith %}
                         {% include "partials/watcher_toggle.html" %}
                         {% include "partials/alerts_toggle.html" %}
+                        {% with oob=false %}
+                        {% include "partials/settings_badge.html" %}
+                        {% endwith %}
                         {% if auth_mode == 'password' %}
                         <button type="button" hx-post="/logout"
                             class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200 hover:border-zinc-700">
@@ -148,6 +151,12 @@
     <dialog id="alerts-config-modal"
         class="bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-2xl p-5 max-w-lg w-full max-h-[85vh] overflow-y-auto backdrop:bg-black/75">
         <div id="alerts-config-body"></div>
+    </dialog>
+
+    <!-- App Settings Modal -->
+    <dialog id="settings-modal"
+        class="bg-zinc-900 text-zinc-100 border border-zinc-700 rounded-2xl p-5 max-w-md w-full max-h-[85vh] overflow-y-auto backdrop:bg-black/75">
+        <div id="settings-modal-body"></div>
     </dialog>
 
     <script>
@@ -535,6 +544,104 @@
             document.getElementById("alerts-config-modal")?.close();
         }
 
+        async function openSettingsModal() {
+            const modal = document.getElementById("settings-modal");
+            const bodyEl = document.getElementById("settings-modal-body");
+            if (!modal || !bodyEl) return;
+            bodyEl.innerHTML = '<div class="text-xs font-mono text-zinc-400 py-4 text-center">Loading settings...</div>';
+            if (typeof modal.showModal === "function") {
+                modal.showModal();
+            }
+            try {
+                const resp = await fetch("/settings", {
+                    credentials: "same-origin",
+                    headers: { "HX-Request": "true" },
+                });
+                if (resp.status === 401) {
+                    window.location.href = "/login";
+                    return;
+                }
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
+                }
+                bodyEl.innerHTML = await resp.text();
+                if (typeof htmx !== "undefined") {
+                    htmx.process(bodyEl);
+                }
+                updateSettingsTzPreview();
+            } catch (_err) {
+                const errEl = document.createElement("div");
+                errEl.className = "p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs font-mono text-rose-300";
+                errEl.textContent = "Failed to load settings.";
+                bodyEl.replaceChildren(errEl);
+            }
+        }
+
+        function closeSettingsModal() {
+            document.getElementById("settings-modal")?.close();
+        }
+
+        function updateSettingsTzPreview() {
+            const previewEl = document.getElementById("settings-local-preview");
+            const selectEl = document.getElementById("settings-tz-select");
+            const customEl = document.getElementById("settings-custom-tz");
+            if (!previewEl || !selectEl) return;
+            const customVal = customEl ? customEl.value.trim() : "";
+            const tz = customVal || selectEl.value || "UTC";
+            try {
+                const fmt = new Intl.DateTimeFormat("en-US", {
+                    timeZone: tz,
+                    month: "short",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                    timeZoneName: "short",
+                });
+                previewEl.textContent = fmt.format(new Date());
+                previewEl.className = "text-xs font-mono text-indigo-300 mt-0.5";
+            } catch (_err) {
+                previewEl.textContent = "Invalid IANA timezone";
+                previewEl.className = "text-xs font-mono text-rose-400 mt-0.5";
+            }
+        }
+
+        function detectBrowserTimezone() {
+            const selectEl = document.getElementById("settings-tz-select");
+            const customEl = document.getElementById("settings-custom-tz");
+            if (!selectEl || typeof Intl === "undefined" || !Intl.DateTimeFormat) return;
+            const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            if (!detected) return;
+            const hasOpt = Array.from(selectEl.options).some((opt) => opt.value === detected);
+            if (!hasOpt) {
+                const opt = document.createElement("option");
+                opt.value = detected;
+                opt.textContent = `${detected} (Browser)`;
+                selectEl.appendChild(opt);
+            }
+            selectEl.value = detected;
+            if (customEl) customEl.value = "";
+            updateSettingsTzPreview();
+        }
+
+        function resetTimezoneToUtc() {
+            const selectEl = document.getElementById("settings-tz-select");
+            const customEl = document.getElementById("settings-custom-tz");
+            if (selectEl) selectEl.value = "UTC";
+            if (customEl) customEl.value = "";
+            updateSettingsTzPreview();
+        }
+
+        function refreshActiveViewForSettings() {
+            if (typeof htmx === "undefined" || !document.getElementById("view-content")) return;
+            const url = new URL(window.location);
+            const activeTab = url.searchParams.get("tab") || "leads";
+            htmx.ajax("GET", `/views/${encodeURIComponent(activeTab)}${url.search}`, {
+                target: "#view-content",
+                swap: "innerHTML",
+            });
+        }
+        document.body.addEventListener("settingsUpdated", refreshActiveViewForSettings);
+
         function fillMakerExitForm(btn, price) {
             if (!btn) return;
             const card = btn.closest("[data-pos-key]");
@@ -684,6 +791,54 @@
             }
         }
 
+        function updateLiveScoreStrip(cardEl, liveScore, wrapSelector = "[data-strat-score-wrap]") {
+            if (!cardEl) return;
+            const wrap = cardEl.querySelector(wrapSelector);
+            const baseBorder = cardEl.dataset.baseBorder;
+            if (baseBorder) {
+                cardEl.classList.remove("border-emerald-700/80", "border-indigo-800/70", "border-amber-700/80", "border-zinc-800");
+                cardEl.classList.add(liveScore && liveScore.state === "in" ? "border-emerald-700/80" : baseBorder);
+            }
+            if (!wrap) return;
+            if (!liveScore) {
+                wrap.style.display = "none";
+                return;
+            }
+            wrap.style.display = "";
+            wrap.classList.remove("border-emerald-800/70", "border-zinc-800");
+            wrap.classList.add(liveScore.state === "in" ? "border-emerald-800/70" : "border-zinc-800");
+
+            const badgeEl = wrap.querySelector("[data-score-badge]");
+            if (badgeEl) {
+                badgeEl.textContent = liveScore.status_label || "";
+                const baseCls = "px-1.5 py-0.5 rounded text-[10px] font-semibold ";
+                if (liveScore.state === "in") {
+                    badgeEl.className = baseCls + "bg-emerald-950 text-emerald-300 border border-emerald-700";
+                } else if (liveScore.state === "post") {
+                    badgeEl.className = baseCls + "bg-zinc-800 text-zinc-300 border border-zinc-700";
+                } else {
+                    badgeEl.className = baseCls + "bg-sky-950/70 text-sky-300 border border-sky-800";
+                }
+            }
+            const lineEl = wrap.querySelector("[data-score-line]");
+            if (lineEl) {
+                const nextLine = liveScore.score_line || "";
+                const prevLine = normalizeText(lineEl.textContent);
+                lineEl.textContent = nextLine;
+                if (prevLine && nextLine && prevLine !== normalizeText(nextLine)) {
+                    flashElement(lineEl, "neutral", false);
+                }
+            }
+            const detailEl = wrap.querySelector("[data-score-detail]");
+            if (detailEl) detailEl.textContent = liveScore.detail_display || "";
+            const metaEl = wrap.querySelector("[data-score-meta]");
+            if (metaEl) {
+                const metaText = liveScore.meta_display || "";
+                metaEl.textContent = metaText;
+                metaEl.style.display = metaText ? "" : "none";
+            }
+        }
+
         async function pollPositionsLive() {
             const container = document.getElementById("active-positions");
             if (!container) return;
@@ -716,6 +871,11 @@
                     spnlEl.textContent = sp.pnl;
                     spnlEl.className = "font-semibold ml-1.5 " + (sp.pnl_positive ? "text-emerald-400" : "text-rose-400");
                 }
+                const commEl = sc.querySelector("[data-commence-display]");
+                if (commEl && sp.commence_display && !sp.live_score) {
+                    commEl.textContent = sp.commence_display;
+                }
+                updateLiveScoreStrip(sc, sp.live_score, "[data-strat-score-wrap]");
             }
             const cards = currentContainer.querySelectorAll("[data-pos-key]");
             const seenKeys = new Set();
@@ -787,6 +947,15 @@
             if (!currentContainer) return;
 
             const liveOrders = data.orders || {};
+            const liveStratOrders = data.strategies || {};
+            const stratOrderCards = currentContainer.querySelectorAll("[data-strat-order-key]");
+            for (const sc of stratOrderCards) {
+                const skey = sc.dataset.stratOrderKey || "";
+                const so = liveStratOrders[skey];
+                if (!so) continue;
+                updateLiveScoreStrip(sc, so.live_score, "[data-order-score-wrap]");
+            }
+
             const cards = currentContainer.querySelectorAll("[data-order-id]");
             const seenIds = new Set();
             let structuralChange = false;
@@ -805,6 +974,9 @@
                 if (bidEl) bidEl.textContent = o.bid_cents;
                 const askEl = card.querySelector("[data-order-ask]");
                 if (askEl) askEl.textContent = o.ask_cents;
+                if (!card.closest("[data-strat-order-key]")) {
+                    updateLiveScoreStrip(card, o.live_score, "[data-order-score-wrap]");
+                }
             }
 
             for (const oid of Object.keys(liveOrders)) {

@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -12,6 +11,7 @@ from spread import db
 from spread.config import settings
 from spread.quota import quota_manager
 from spread.strategy import STRATEGIES, kalshi_fee_per_contract
+from spread.time_utils import KALSHI_TICKER_TZ
 
 ODDS_API_KEY = settings.odds_api_key
 ODDS_API_BASE = settings.odds_api_base
@@ -19,7 +19,8 @@ ODDS_BOOKMAKERS = settings.odds_bookmakers
 ODDS_REGIONS = settings.odds_regions
 ODDS_MARKETS = settings.odds_markets
 KALSHI_PUBLIC_BASE = settings.kalshi_public_api_base
-LOCAL_TZ = ZoneInfo("America/New_York")
+# Backwards-compatible alias: Kalshi ticker date slugs (e.g. 26DEC06) follow US Eastern schedule dates.
+LOCAL_TZ = KALSHI_TICKER_TZ
 MAX_ORDER_DOLLARS = settings.max_order_dollars
 ALLOW_FRACTIONAL_CONTRACTS = settings.allow_fractional_contracts
 SUBCENT_FEES = settings.subcent_fees
@@ -310,7 +311,7 @@ def date_matches(commence_iso: str, ticker: str) -> bool:
     if not t_date:
         return True
     dt_local = datetime.fromisoformat(commence_iso.replace("Z", "+00:00")).astimezone(
-        LOCAL_TZ
+        KALSHI_TICKER_TZ
     )
     return t_date == dt_local.strftime("%y%b%d").upper()
 
@@ -630,7 +631,7 @@ def fetch_sportsbook_fair_probs(
                 "matchup": f"{away} @ {home}",
                 "home": home,
                 "away": away,
-                "commence_time": event["commence_time"],
+                "commence_time": commence_dt.astimezone(UTC).isoformat(),
                 "source": source,
                 "teams": {home: avg_home, away: avg_away} if h2h_all else {},
                 "spreads": fair_spreads,

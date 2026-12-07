@@ -1,0 +1,5 @@
+<button id="settings-modal-btn" type="button" onclick="openSettingsModal()" {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    title="Display Timezone: {{ display_timezone }} ({{ display_timezone_offset }})"
+    class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200 hover:border-zinc-700">
+    TZ: {{ display_timezone_abbr }}
+</button>

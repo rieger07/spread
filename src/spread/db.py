@@ -9,6 +9,7 @@ from typing import Any
 
 from spread.config import settings
 from spread.strategy import format_contracts, format_fee_dollars
+from spread.time_utils import to_utc_iso, utc_today_str
 
 DB_PATH = settings.db_path
 PAPER_STARTING_CASH = settings.paper_starting_cash
@@ -168,6 +169,12 @@ def init_db() -> None:
             );
 
             CREATE TABLE IF NOT EXISTS alert_preferences (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -497,7 +504,7 @@ def upsert_edges(
                     e.sport,
                     mtype,
                     e.matchup,
-                    e.commence_time,
+                    to_utc_iso(e.commence_time) or e.commence_time,
                     e.team,
                     e.kalshi_ask,
                     e.fair_prob,
@@ -555,11 +562,11 @@ def get_edge(ticker: str, side: str = "YES") -> sqlite3.Row | None:
         ).fetchone()
 
 
-def get_edge_meta(ticker: str) -> dict[str, str] | None:
+def get_edge_meta(ticker: str) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT team, matchup, market_type FROM edges
+            SELECT team, matchup, market_type, commence_time, sport FROM edges
             WHERE kalshi_ticker = ?
             ORDER BY CASE WHEN UPPER(side) = 'YES' THEN 0 ELSE 1 END
             LIMIT 1
@@ -572,6 +579,8 @@ def get_edge_meta(ticker: str) -> dict[str, str] | None:
         "team": row["team"],
         "matchup": row["matchup"],
         "market_type": row["market_type"],
+        "commence_time": row["commence_time"],
+        "sport": row["sport"] or "",
     }
 
 
@@ -737,7 +746,8 @@ def upsert_pair_opportunities(
                     str(_pair_field(p, "pair_type")),
                     str(_pair_field(p, "sport")),
                     str(_pair_field(p, "matchup")),
-                    str(_pair_field(p, "commence_time")),
+                    to_utc_iso(_pair_field(p, "commence_time"))
+                    or str(_pair_field(p, "commence_time")),
                     str(_pair_field(p, "leg1_ticker")),
                     str(_pair_field(p, "leg1_side")).upper(),
                     str(_pair_field(p, "leg1_label")),
@@ -900,37 +910,42 @@ def get_active_ticker_contracts(mode: str, tickers: list[str]) -> dict[str, Deci
     return totals
 
 
-def record_odds_credits(credits: int) -> int:
+def record_odds_credits(credits: int, *, utc_date: str | None = None) -> int:
     if credits <= 0:
-        return get_today_odds_credits()
+        return get_today_odds_credits(utc_date=utc_date)
+    today_utc = utc_date or utc_today_str()
     now = datetime.now(UTC).isoformat()
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO odds_credit_usage (usage_date, credits_used, updated_at)
-            VALUES (date('now', 'localtime'), ?, ?)
+            VALUES (?, ?, ?)
             ON CONFLICT(usage_date) DO UPDATE SET
                 credits_used = odds_credit_usage.credits_used + excluded.credits_used,
                 updated_at = excluded.updated_at
             """,
-            (credits, now),
+            (today_utc, credits, now),
         )
         row = conn.execute(
-            "SELECT credits_used FROM odds_credit_usage WHERE usage_date = date('now', 'localtime')"
+            "SELECT credits_used FROM odds_credit_usage WHERE usage_date = ?",
+            (today_utc,),
         ).fetchone()
     return int(row["credits_used"]) if row else credits
 
 
-def get_today_odds_credits() -> int:
+def get_today_odds_credits(*, utc_date: str | None = None) -> int:
+    today_utc = utc_date or utc_today_str()
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT credits_used FROM odds_credit_usage WHERE usage_date = date('now', 'localtime')"
+            "SELECT credits_used FROM odds_credit_usage WHERE usage_date = ?",
+            (today_utc,),
         ).fetchone()
     return int(row["credits_used"]) if row else 0
 
 
-def get_local_daily_spend(mode: str) -> Decimal:
-    """Return today's local recorded non-canceled buy cost in USD for the active mode."""
+def get_local_daily_spend(mode: str, *, utc_date: str | None = None) -> Decimal:
+    """Return today's UTC recorded non-canceled buy cost in USD for the active mode."""
+    today_utc = utc_date or utc_today_str()
     with get_conn() as conn:
         if mode == "paper":
             rows = conn.execute(
@@ -938,8 +953,9 @@ def get_local_daily_spend(mode: str) -> Decimal:
                 SELECT cost_dollars, fee_dollars FROM paper_orders
                 WHERE status != 'canceled'
                   AND COALESCE(order_action, 'buy') = 'buy'
-                  AND date(created_at, 'localtime') = date('now', 'localtime')
-                """
+                  AND date(created_at) = ?
+                """,
+                (today_utc,),
             ).fetchall()
             return sum(
                 (
@@ -955,8 +971,9 @@ def get_local_daily_spend(mode: str) -> Decimal:
                 WHERE env = 'prod'
                   AND COALESCE(status, 'open') != 'canceled'
                   AND COALESCE(order_action, 'buy') = 'buy'
-                  AND date(created_at, 'localtime') = date('now', 'localtime')
-                """
+                  AND date(created_at) = ?
+                """,
+                (today_utc,),
             ).fetchall()
             return sum(
                 (Decimal(r["cost_dollars"]) for r in rows), Decimal("0.00")
@@ -2457,6 +2474,57 @@ def set_alert_preferences(
             """,
             rows,
         )
+
+
+def get_app_settings() -> dict[str, str]:
+    """Return persisted application settings from SQLite."""
+    try:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def get_app_setting(key: str, default: str | None = None) -> str | None:
+    """Return a single persisted application setting value, or default if missing."""
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        return str(row["value"]) if row is not None else default
+    except sqlite3.OperationalError:
+        return default
+
+
+def set_app_settings(
+    updates: dict[str, str], updated_at: str | None = None
+) -> None:
+    """Persist application settings key/value pairs in SQLite."""
+    if not updates:
+        return
+    now = updated_at or datetime.now(UTC).isoformat()
+    rows = [(str(k), str(v), now) for k, v in updates.items()]
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+
+
+def set_app_setting(
+    key: str, value: str, updated_at: str | None = None
+) -> None:
+    """Persist a single application setting in SQLite."""
+    set_app_settings({key: value}, updated_at=updated_at)
 
 
 def record_known_login_ip(ip: str, seen_at: str | None = None) -> bool:

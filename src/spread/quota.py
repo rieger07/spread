@@ -9,6 +9,7 @@ from typing import Any
 
 from spread import db
 from spread.config import settings
+from spread.time_utils import utc_today_str
 
 MONTHLY_BUDGET = settings.odds_monthly_budget
 DAILY_MAX_CREDITS = settings.odds_daily_max_credits
@@ -87,15 +88,16 @@ class QuotaManager:
                         (rem, used, now),
                     )
                 if spent > 0:
+                    today_utc = utc_today_str()
                     conn.execute(
                         """
                         INSERT INTO odds_credit_usage (usage_date, credits_used, updated_at)
-                        VALUES (date('now', 'localtime'), ?, ?)
+                        VALUES (?, ?, ?)
                         ON CONFLICT(usage_date) DO UPDATE SET
                             credits_used = odds_credit_usage.credits_used + excluded.credits_used,
                             updated_at = excluded.updated_at
                         """,
-                        (spent, now),
+                        (today_utc, spent, now),
                     )
         if spent > 0 and self.db_path is None:
             try:
@@ -109,10 +111,12 @@ class QuotaManager:
         return {"remaining": rem, "used": used, "last": last_cost}
 
     def status(self) -> dict[str, Any]:
+        today_utc = utc_today_str()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM odds_quota WHERE id = 1").fetchone()
             credit_row = conn.execute(
-                "SELECT credits_used FROM odds_credit_usage WHERE usage_date = date('now', 'localtime')"
+                "SELECT credits_used FROM odds_credit_usage WHERE usage_date = ?",
+                (today_utc,),
             ).fetchone()
 
         now = datetime.now(UTC)

@@ -254,7 +254,7 @@ def _extract_commence_time(market: dict[str, Any]) -> str:
         try:
             local_day = datetime.strptime(t_date, "%y%b%d")
             local_dt = local_day.replace(
-                hour=23, minute=59, second=59, tzinfo=scanner.LOCAL_TZ
+                hour=23, minute=59, second=59, tzinfo=scanner.KALSHI_TICKER_TZ
             )
             return local_dt.astimezone(UTC).isoformat()
         except ValueError:

@@ -5,7 +5,6 @@ import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from datetime import time as dt_time
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 from urllib.parse import urlparse
@@ -26,6 +25,7 @@ from spread.strategy import (
     format_fee_dollars,
     is_sharp_book_source,
 )
+from spread.time_utils import parse_utc_dt, utc_day_start
 
 logger = logging.getLogger(__name__)
 
@@ -627,14 +627,11 @@ class KalshiClient:
         return result
 
     def get_resting_buy_exposure_dollars(self) -> Decimal:
-        """Sum remaining dollar commitment of today's resting buy orders on Kalshi."""
+        """Sum remaining dollar commitment of today's (UTC) resting buy orders on Kalshi."""
         if not self.configured:
             return Decimal("0.00")
 
-        local_now = datetime.now().astimezone()
-        start_of_local_day = datetime.combine(
-            local_now.date(), dt_time.min, tzinfo=local_now.tzinfo
-        )
+        start_of_utc_day = utc_day_start()
 
         total = Decimal("0.00")
         cursor: str | None = None
@@ -654,14 +651,9 @@ class KalshiClient:
 
                 created_raw = o.get("created_time") or o.get("created_at")
                 if created_raw:
-                    try:
-                        created_dt = datetime.fromisoformat(
-                            str(created_raw).replace("Z", "+00:00")
-                        )
-                        if created_dt.astimezone(local_now.tzinfo) < start_of_local_day:
-                            continue
-                    except ValueError:
-                        pass
+                    created_dt = parse_utc_dt(created_raw)
+                    if created_dt is not None and created_dt < start_of_utc_day:
+                        continue
 
                 rem = Decimal(
                     str(
@@ -779,6 +771,8 @@ class KalshiClient:
             item["market_label"] = edge_meta["team"]
             item["matchup"] = edge_meta["matchup"]
             item["commence_time"] = edge_meta.get("commence_time") or q.get("commence_time")
+            if not item.get("sport") and edge_meta.get("sport"):
+                item["sport"] = edge_meta["sport"]
         else:
             item["market_label"] = str(q.get("subtitle") or "")
             item["matchup"] = str(q.get("title") or "")
@@ -2868,11 +2862,8 @@ class KalshiClient:
         if not self.configured:
             return Decimal("0.00")
 
-        local_now = datetime.now().astimezone()
-        start_of_local_day = datetime.combine(
-            local_now.date(), dt_time.min, tzinfo=local_now.tzinfo
-        )
-        min_ts_sec = int(start_of_local_day.timestamp())
+        start_of_utc_day = utc_day_start()
+        min_ts_sec = int(start_of_utc_day.timestamp())
 
         total = Decimal("0.00")
         cursor: str | None = None

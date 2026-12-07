@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -15,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import spread.kalshi as kalshi_mod
-from spread import analytics, db, options, pairs, paper
+from spread import analytics, db, options, pairs, paper, scores, time_utils
 from spread.alerts import ALERT_CATEGORIES, alert_manager
 from spread.config import configure_logging, settings
 from spread.kalshi import (
@@ -25,6 +24,7 @@ from spread.kalshi import (
 from spread.paper import paper_sim_controller
 from spread.quota import quota_manager
 from spread.scanner import kalshi_taker_fee, scan_edges_with_report
+from spread.scores import live_score_manager
 from spread.security import (
     CSRF_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -119,7 +119,6 @@ VALID_PAIR_MAX_SPREADS = {"", "2", "5", "10"}
 VALID_HISTORY_SECTIONS = {"overview", "diagnostics", "monthly", "journal"}
 VALID_DATE_RANGES = {"30d", "90d", "ytd", "1y", "all"}
 VALID_HISTORY_MODES = {"prod", "paper", "combined"}
-LOCAL_TZ = ZoneInfo("America/New_York")
 
 
 def _sizing_context() -> dict[str, Any]:
@@ -171,6 +170,8 @@ def _sizing_context() -> dict[str, Any]:
 def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]]:
     sort_mode = sort_by if sort_by in VALID_SORTS else "date_edge"
     now = datetime.now(UTC)
+    tz_name = time_utils.get_display_timezone_name()
+    tz_obj = time_utils.get_zoneinfo(tz_name)
     raw_items = [dict(r) for r in rows]
     snaps = db.get_kalshi_snapshots([item["kalshi_ticker"] for item in raw_items])
     sizing = _sizing_context() if raw_items else None
@@ -208,8 +209,8 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
         item["card_dom_id"] = re.sub(
             r"[^A-Za-z0-9_-]", "_", f"{item['kalshi_ticker']}-{side}"
         )
-        dt_utc = datetime.fromisoformat(item["commence_time"].replace("Z", "+00:00"))
-        dt_local = dt_utc.astimezone(LOCAL_TZ)
+        dt_utc = time_utils.parse_utc_dt(item.get("commence_time")) or now
+        dt_local = dt_utc.astimezone(tz_obj)
         delta = dt_utc - now
         days = max(0, delta.days)
         hours = max(0, delta.seconds // 3600)
@@ -217,7 +218,9 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
         rel = f"in {days}d" if days >= 1 else f"in {hours}h"
         item["_dt_utc"] = dt_utc
         item["_local_date"] = dt_local.date()
-        item["event_date_display"] = dt_local.strftime("%a, %b %-d · %-I:%M %p %Z")
+        item["event_date_display"] = time_utils.format_display_event_dt(
+            dt_utc, tz_name=tz_name
+        )
         item["event_rel_display"] = rel
         item["is_long_lockup"] = delta > timedelta(days=7)
         item["kalshi_url"] = build_kalshi_market_url(item["kalshi_ticker"])
@@ -421,6 +424,8 @@ def _format_pairs(
     active_sport = _normalize_pair_sport(pair_sport)
     active_sort = pair_sort if pair_sort in VALID_PAIR_SORTS else "ev"
     now = datetime.now(UTC)
+    tz_name = time_utils.get_display_timezone_name()
+    tz_obj = time_utils.get_zoneinfo(tz_name)
     raw_items = [dict(r) for r in rows]
     all_tickers: list[str] = []
     for item in raw_items:
@@ -436,18 +441,16 @@ def _format_pairs(
         item["leg1_url"] = build_kalshi_market_url(str(item["leg1_ticker"]))
         item["leg2_url"] = build_kalshi_market_url(str(item["leg2_ticker"]))
 
-        dt_utc = datetime.fromisoformat(
-            str(item["commence_time"]).replace("Z", "+00:00")
-        )
-        if dt_utc.tzinfo is None:
-            dt_utc = dt_utc.replace(tzinfo=UTC)
-        dt_local = dt_utc.astimezone(LOCAL_TZ)
+        dt_utc = time_utils.parse_utc_dt(item.get("commence_time")) or now
+        dt_local = dt_utc.astimezone(tz_obj)
         delta = dt_utc - now
         hours_to_start = delta.total_seconds() / 3600.0
         days = max(0, delta.days)
         hours = max(0, delta.seconds // 3600)
         rel = f"in {days}d" if days >= 1 else f"in {hours}h"
-        item["event_date_display"] = dt_local.strftime("%a, %b %-d · %-I:%M %p %Z")
+        item["event_date_display"] = time_utils.format_display_event_dt(
+            dt_utc, tz_name=tz_name
+        )
         item["event_rel_display"] = rel
         item["is_long_lockup"] = delta > timedelta(days=7)
 
@@ -726,16 +729,8 @@ def _pairs_context(
     }
 
 
-def _format_local_ts(raw: str | None) -> str:
-    if not raw:
-        return ""
-    try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        return ""
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(LOCAL_TZ).strftime("%b %-d, %-I:%M %p")
+def _format_local_ts(raw: str | None, tz_name: str | None = None) -> str:
+    return time_utils.format_display_short_ts(raw, tz_name=tz_name)
 
 
 def _strategy_display_label(strategy_key: str, order_style: str) -> str:
@@ -801,12 +796,13 @@ def _history_context(
         source=source,
         date_range=eff_range,
     )
+    tz_name = time_utils.get_display_timezone_name()
     for t in trades:
         t["kalshi_url"] = build_kalshi_market_url(t["ticker"])
         t["strategy_label"] = _strategy_display_label(t["strategy"], t["order_style"])
-        t["placed_display"] = _format_local_ts(t.get("created_at"))
-        t["commence_display"] = _format_local_ts(t.get("commence_time"))
-        t["settled_display"] = _format_local_ts(t.get("settled_at"))
+        t["placed_display"] = _format_local_ts(t.get("created_at"), tz_name=tz_name)
+        t["commence_display"] = _format_local_ts(t.get("commence_time"), tz_name=tz_name)
+        t["settled_display"] = _format_local_ts(t.get("settled_at"), tz_name=tz_name)
 
     source_options = ["sharp", "consensus"]
     for g in analytics_data.get("by_source", []):
@@ -1124,6 +1120,7 @@ def dashboard(
             "selected_markets": set(ALL_MARKETS),
             "csrf_token": getattr(request.state, "csrf_token", ""),
             "auth_mode": getattr(request.state, "auth_mode", ""),
+            **_settings_badge_context(),
             **_kpi_context(),
         }
     )
@@ -1590,6 +1587,7 @@ def _positions_context(
 ) -> dict[str, Any]:
     is_paper = kalshi_mod.TRADING_MODE == "paper"
     positions = kalshi_client.list_active_positions()
+    live_score_manager.attach_live_scores(positions)
     try:
         resting = kalshi_client.list_resting_orders()
     except Exception:
@@ -1626,6 +1624,7 @@ def positions_partial(request: Request):
 @app.get("/positions/live")
 def positions_live():
     positions = kalshi_client.list_active_positions()
+    live_score_manager.attach_live_scores(positions)
     try:
         resting = kalshi_client.list_resting_orders()
     except Exception:
@@ -1655,6 +1654,8 @@ def positions_live():
             "scalp_eligible": bool(p.get("scalp_eligible", False)),
             "resting_exit_qty": str(p.get("resting_exit_qty") or ""),
             "resting_exit_price": str(p.get("resting_exit_price") or ""),
+            "commence_display": str(p.get("commence_display") or ""),
+            "live_score": p.get("live_score"),
         }
     strat_map: dict[str, dict[str, Any]] = {}
     for sp in strategy_positions:
@@ -1666,6 +1667,8 @@ def positions_live():
             "delta": float(sp["delta"]),
             "gamma": float(sp["gamma"]),
             "lockup_display": str(sp["lockup_display"]),
+            "commence_display": str(sp.get("commence_display") or ""),
+            "live_score": sp.get("live_score"),
         }
     return JSONResponse({"positions": pos_map, "strategies": strat_map})
 
@@ -1796,6 +1799,7 @@ def _orders_context(
     flash_ok: bool = True,
 ) -> dict[str, Any]:
     orders = kalshi_client.list_resting_orders()
+    live_score_manager.attach_live_scores(orders)
     strategy_orders = options.group_resting_orders_into_strategies(orders)
     ctx: dict[str, Any] = {
         "orders": orders,
@@ -1859,6 +1863,8 @@ def cancel_strategy_orders_route(
 @app.get("/orders/live")
 def orders_live():
     orders = kalshi_client.list_resting_orders()
+    live_score_manager.attach_live_scores(orders)
+    strategy_orders = options.group_resting_orders_into_strategies(orders)
     order_map: dict[str, dict[str, Any]] = {}
     for o in orders:
         oid = str(o.get("id") or "")
@@ -1870,8 +1876,16 @@ def orders_live():
             "cost": str(o.get("cost") or ""),
             "bid_cents": str(o.get("bid_cents") or "—"),
             "ask_cents": str(o.get("ask_cents") or "—"),
+            "commence_display": str(o.get("commence_display") or ""),
+            "live_score": o.get("live_score"),
         }
-    return JSONResponse({"orders": order_map})
+    strat_order_map: dict[str, dict[str, Any]] = {}
+    for so in strategy_orders:
+        strat_order_map[str(so["strategy_key"])] = {
+            "commence_display": str(so.get("commence_display") or ""),
+            "live_score": so.get("live_score"),
+        }
+    return JSONResponse({"orders": order_map, "strategies": strat_order_map})
 
 
 @app.post("/orders/{order_id}/amend", response_class=HTMLResponse)
@@ -1922,6 +1936,86 @@ def cancel_order_route(
         "partials/orders.html",
         _orders_context(flash=msg, flash_ok=res["ok"]),
         headers={"HX-Trigger": "statsUpdated"},
+    )
+
+
+def _settings_badge_context(tz_name: str | None = None) -> dict[str, str]:
+    active_tz = tz_name if tz_name is not None else time_utils.get_display_timezone_name()
+    return {
+        "display_timezone": active_tz,
+        "display_timezone_abbr": time_utils.get_timezone_abbr(active_tz),
+        "display_timezone_offset": time_utils.get_timezone_offset_label(active_tz),
+    }
+
+
+def _settings_modal_context(
+    *,
+    save_flash: str | None = None,
+    save_ok: bool = True,
+    oob_settings_badge: bool = False,
+    submitted_tz: str | None = None,
+    submitted_custom: str = "",
+) -> dict[str, Any]:
+    active_tz = time_utils.get_display_timezone_name()
+    selected_tz = submitted_tz if submitted_tz is not None else active_tz
+    now_utc = datetime.now(UTC)
+    return {
+        **_settings_badge_context(active_tz),
+        "selected_timezone": selected_tz,
+        "custom_timezone": submitted_custom,
+        "timezone_options": time_utils.timezone_options_for_select(selected_tz),
+        "utc_now_display": now_utc.strftime("%Y-%m-%d %H:%M UTC"),
+        "local_now_display": time_utils.format_display_short_ts(
+            now_utc, tz_name=active_tz
+        ),
+        "live_scores_enabled": scores.is_live_scores_enabled(),
+        "save_flash": save_flash,
+        "save_ok": save_ok,
+        "oob_settings_badge": oob_settings_badge,
+    }
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def get_settings_modal(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "partials/settings_modal.html",
+        _settings_modal_context(),
+    )
+
+
+@app.post("/settings", response_class=HTMLResponse)
+async def save_settings_modal(request: Request):
+    form = await request.form()
+    display_tz = str(form.get("display_timezone") or "").strip()
+    custom_tz = str(form.get("custom_timezone") or "").strip()
+    raw_tz = custom_tz or display_tz
+
+    try:
+        clean_tz = time_utils.validate_timezone(raw_tz)
+    except ValueError as exc:
+        return templates.TemplateResponse(
+            request,
+            "partials/settings_modal.html",
+            _settings_modal_context(
+                save_flash=str(exc),
+                save_ok=False,
+                oob_settings_badge=False,
+                submitted_tz=display_tz or None,
+                submitted_custom=custom_tz,
+            ),
+        )
+
+    db.set_app_setting("display_timezone", clean_tz)
+    return templates.TemplateResponse(
+        request,
+        "partials/settings_modal.html",
+        _settings_modal_context(
+            save_flash=f"Saved! Display timezone set to {clean_tz}.",
+            save_ok=True,
+            oob_settings_badge=True,
+        ),
+        headers={"HX-Trigger": "settingsUpdated"},
     )
 
 

@@ -638,6 +638,11 @@ def group_positions_into_strategies(
                 "pending_leg_note": "",
                 "sport": sport,
                 "matchup": str(p1.get("matchup") or p2.get("matchup") or ""),
+                "commence_time": commence,
+                "commence_display": str(
+                    p1.get("commence_display") or p2.get("commence_display") or ""
+                ),
+                "live_score": p1.get("live_score") or p2.get("live_score"),
                 "target_label": str(match_info["target_label"]),
                 "matched_qty": _format_qty(matched_qty),
                 "gross_cost": f"{gross_cost:.2f}",
@@ -800,6 +805,9 @@ def group_positions_into_strategies(
                 "pending_leg_note": pending_note,
                 "sport": m["sport"],
                 "matchup": str(p.get("matchup") or ""),
+                "commence_time": str(p.get("commence_time") or ""),
+                "commence_display": str(p.get("commence_display") or ""),
+                "live_score": p.get("live_score"),
                 "target_label": target_lbl,
                 "matched_qty": _format_qty(rem),
                 "gross_cost": f"{cost_dec:.2f}",
@@ -975,6 +983,11 @@ def group_resting_orders_into_strategies(
                 "is_multi_leg": True,
                 "sport": sport,
                 "matchup": str(o1.get("matchup") or o2.get("matchup") or ""),
+                "commence_time": commence,
+                "commence_display": str(
+                    o1.get("commence_display") or o2.get("commence_display") or ""
+                ),
+                "live_score": o1.get("live_score") or o2.get("live_score"),
                 "target_label": str(info["target_label"]),
                 "matched_qty": _format_qty(matched_qty),
                 "gross_cost": f"{gross_cost:.2f}",
@@ -1013,6 +1026,9 @@ def group_resting_orders_into_strategies(
                 "is_multi_leg": False,
                 "sport": m["sport"],
                 "matchup": str(o.get("matchup") or ""),
+                "commence_time": str(o.get("commence_time") or ""),
+                "commence_display": str(o.get("commence_display") or ""),
+                "live_score": o.get("live_score"),
                 "target_label": str(o.get("market_label") or o.get("ticker") or ""),
                 "matched_qty": _format_qty(remaining[idx]),
                 "legs": [{**o, "eff_side": s_eff, "eff_price": f"{p_eff:.2f}"}],
