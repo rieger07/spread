@@ -75,10 +75,33 @@
 
     <div class="space-y-2 border-t border-zinc-800 pt-2">
         <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-400">Thresholds &amp; Quiet Hours</div>
+        <div class="bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 space-y-1">
+            <div class="text-zinc-300 text-[11px]">Spread App URL (for ntfy deep links)</div>
+            <div class="flex items-center gap-2">
+                <input type="url" id="alert-public-url" name="public_url" value="{{ public_url }}"
+                    placeholder="https://spread.example.com"
+                    class="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200" />
+                <button type="button" onclick="useCurrentOriginForAlerts()"
+                    class="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[11px] font-mono shrink-0">
+                    Use Current
+                </button>
+            </div>
+            <div class="text-[10px] text-zinc-500">Enables tap-to-open links in ntfy notifications (or set SPREAD_PUBLIC_URL in .env)</div>
+        </div>
         <div class="grid grid-cols-2 gap-2 text-xs">
             <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
                 <span class="text-zinc-300 text-[11px]">Min Maker Edge (%)</span>
                 <input type="number" step="0.1" min="0.1" max="99" name="min_edge_pct" value="{{ min_edge_pct }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Edge Cooldown (mins)</span>
+                <input type="number" step="1" min="0" max="10080" name="cooldown_minutes" value="{{ cooldown_minutes }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Edge Max Lockup (h)</span>
+                <input type="number" step="1" min="0" name="edge_max_lockup_hours" value="{{ edge_max_lockup_hours }}"
                     class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
             </label>
             <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
@@ -104,6 +127,11 @@
             <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
                 <span class="text-zinc-300 text-[11px]">Pair Max Lockup (h)</span>
                 <input type="number" step="1" min="0" name="pair_max_lockup_hours" value="{{ pair_max_lockup_hours }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Pair Cooldown (mins)</span>
+                <input type="number" step="15" min="0" max="10080" name="pair_cooldown_minutes" value="{{ pair_cooldown_minutes }}"
                     class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
             </label>
         </div>

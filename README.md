@@ -68,24 +68,28 @@ Configure `SPREAD_ALERTS_ENABLED=true` with `SPREAD_ALERT_PROVIDER` (`ntfy`, `di
 SPREAD_ALERTS_ENABLED=true
 SPREAD_ALERT_PROVIDER=ntfy
 SPREAD_ALERT_URL=https://ntfy.sh/your-private-spread-topic
+# SPREAD_PUBLIC_URL=https://spread.example.com
 # SPREAD_ALERT_TOKEN=tk_your_ntfy_access_token
 SPREAD_ALERT_MIN_EDGE=0.035
 SPREAD_ALERT_COOLDOWN_MINUTES=60
 SPREAD_ALERT_REARM_DELTA=0.02
-# Optional quiet hours (ET, HH:MM-HH:MM) — suppresses low/default, bypassed by high/urgent
+SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS=48
+# Optional quiet hours (display timezone, HH:MM-HH:MM) — suppresses low/default, bypassed by high/urgent
 SPREAD_ALERT_QUIET_HOURS=
-# Optional background 0-credit Kalshi Pair Watcher
+# Optional background 0-credit Kalshi Pair Watcher (only strict taker arbs bypass filters)
 SPREAD_PAIR_WATCHER_ENABLED=false
 SPREAD_ALERT_PAIR_MIN_EV=0.03
 SPREAD_ALERT_PAIR_MIN_VOLUME=50
 SPREAD_ALERT_PAIR_MAX_SPREAD_CENTS=10
-SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS=168
+SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS=24
+SPREAD_ALERT_PAIR_COOLDOWN_MINUTES=360
 ```
 
+- **Clickable Deep Links (`SPREAD_PUBLIC_URL` or Config Modal):** When set, notifications include an ntfy `Click` target and `Actions` buttons (`Open in Spread` + Kalshi market link(s), also appended to Discord/Telegram/Webhook alerts). Tapping an alert preserves the target tab/card across `/login` and highlights the focused card in Spread.
 - **Priority Tiers (`urgent`, `high`, `default`, `low`):** Mapped across `ntfy` (`Priority` + contextual `Tags`), Discord, Telegram, and JSON webhooks. High/urgent alerts bypass optional quiet hours.
-- **Trading & Execution:** Watcher directional edges (deduplicated by `(kalshi_ticker, side)` with cooldown/re-arm), live WebSocket edge spikes (guarded by `SPREAD_ALERT_WS_MAX_FAIR_AGE_MINS` freshness), 0-credit Pair Watcher alerts (strict taker/maker arbs + liquid `+EV` middles/condors), paper/prod fills (both WS and REST settlement sync), external cancels, settlements, and 80%/100% Odds API quota warnings.
+- **Trading & Execution:** Watcher directional edges and live WebSocket edge spikes include start countdowns and display-timezone kickoff times, filter by `SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS`, and skip dismissed/past-start markets. 0-credit Pair Watcher alerts emit only strict taker arbs and liquid/timely maker arbs/middles/condors, consolidated to the highest-EV pair per game with per-game cooldown (`SPREAD_ALERT_PAIR_COOLDOWN_MINUTES`) and dismissed-pair suppression. Paper/prod fills, external cancels, settlements, and 80%/100% Odds API quota warnings are also delivered.
 - **Safety, System Health & Security:** Market Maker daily-loss halts (`urgent`), WS-disconnect quote cancels, prod gate blocks, auto-scalp/MM order placement failures, prolonged Kalshi WS outages + recovery (`SPREAD_ALERT_WS_OUTAGE_SECONDS`), repeated background loop failures (`SPREAD_ALERT_LOOP_ERROR_THRESHOLD`), startup notices, login lockouts/failures (`SPREAD_ALERT_LOGIN_FAILURE_THRESHOLD`), and unrecognized IP logins.
-- **Dashboard Config Modal (`GET/POST /alerts/config`):** Persists per-category toggles, thresholds, quiet hours, and the 0-credit Pair Watcher toggle in SQLite (`alert_preferences`) across restarts.
+- **Dashboard Config Modal (`GET/POST /alerts/config`):** Persists Spread App URL, per-category toggles, edge/pair cooldown & lockup thresholds, quiet hours, and the 0-credit Pair Watcher toggle in SQLite (`alert_preferences`) across restarts.
 
 ## Performance Analytics, Trade Journal & Pre-Game CLV
 

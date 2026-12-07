@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -202,12 +203,14 @@ class Settings:
     alerts_enabled: bool
     alert_provider: str
     alert_url: str
+    public_url: str
     alert_token: str
     alert_telegram_token: str
     alert_telegram_chat_id: str
     alert_min_edge: float
     alert_cooldown_minutes: int
     alert_rearm_delta: float
+    alert_edge_max_lockup_hours: float
     alert_cat_edges: bool
     alert_cat_ws_edges: bool
     alert_cat_pairs: bool
@@ -228,6 +231,7 @@ class Settings:
     alert_pair_min_volume: float
     alert_pair_max_spread_cents: float
     alert_pair_max_lockup_hours: float
+    alert_pair_cooldown_minutes: int
     alert_pair_rearm_delta: float
 
     kelly_fraction: float
@@ -493,6 +497,16 @@ def load_settings(
             )
     else:
         alert_url = ""
+    raw_public_url = (source.get("SPREAD_PUBLIC_URL") or "").strip()
+    if raw_public_url:
+        public_url = _normalize_url(raw_public_url, raw_public_url, "SPREAD_PUBLIC_URL")
+        parsed_pub = urlparse(public_url)
+        if parsed_pub.scheme not in ("http", "https") or not parsed_pub.netloc:
+            raise ValueError(
+                f"SPREAD_PUBLIC_URL must use http:// or https:// (got {public_url!r})"
+            )
+    else:
+        public_url = ""
     alert_token = (source.get("SPREAD_ALERT_TOKEN") or "").strip()
     alert_telegram_token = (source.get("SPREAD_TELEGRAM_BOT_TOKEN") or "").strip()
     alert_telegram_chat_id = (source.get("SPREAD_TELEGRAM_CHAT_ID") or "").strip()
@@ -507,7 +521,8 @@ def load_settings(
         source.get("SPREAD_ALERT_COOLDOWN_MINUTES"),
         "SPREAD_ALERT_COOLDOWN_MINUTES",
         60,
-        min_value=1,
+        min_value=0,
+        max_value=10080,
     )
     alert_rearm_delta = _parse_float(
         source.get("SPREAD_ALERT_REARM_DELTA"),
@@ -515,6 +530,12 @@ def load_settings(
         0.02,
         min_value=0.0,
         max_value=0.99,
+    )
+    alert_edge_max_lockup_hours = _parse_float(
+        source.get("SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS"),
+        "SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS",
+        48.0,
+        min_value=0.0,
     )
     alert_cat_edges = _parse_bool(source.get("SPREAD_ALERT_EDGES_ENABLED"), True)
     alert_cat_ws_edges = _parse_bool(source.get("SPREAD_ALERT_WS_EDGES_ENABLED"), True)
@@ -591,8 +612,15 @@ def load_settings(
     alert_pair_max_lockup_hours = _parse_float(
         source.get("SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS"),
         "SPREAD_ALERT_PAIR_MAX_LOCKUP_HOURS",
-        168.0,
+        24.0,
         min_value=0.0,
+    )
+    alert_pair_cooldown_minutes = _parse_int(
+        source.get("SPREAD_ALERT_PAIR_COOLDOWN_MINUTES"),
+        "SPREAD_ALERT_PAIR_COOLDOWN_MINUTES",
+        360,
+        min_value=0,
+        max_value=10080,
     )
     alert_pair_rearm_delta = _parse_float(
         source.get("SPREAD_ALERT_PAIR_REARM_DELTA"),
@@ -761,12 +789,14 @@ def load_settings(
         alerts_enabled=alerts_enabled,
         alert_provider=alert_provider,
         alert_url=alert_url,
+        public_url=public_url,
         alert_token=alert_token,
         alert_telegram_token=alert_telegram_token,
         alert_telegram_chat_id=alert_telegram_chat_id,
         alert_min_edge=alert_min_edge,
         alert_cooldown_minutes=alert_cooldown_minutes,
         alert_rearm_delta=alert_rearm_delta,
+        alert_edge_max_lockup_hours=alert_edge_max_lockup_hours,
         alert_cat_edges=alert_cat_edges,
         alert_cat_ws_edges=alert_cat_ws_edges,
         alert_cat_pairs=alert_cat_pairs,
@@ -787,6 +817,7 @@ def load_settings(
         alert_pair_min_volume=alert_pair_min_volume,
         alert_pair_max_spread_cents=alert_pair_max_spread_cents,
         alert_pair_max_lockup_hours=alert_pair_max_lockup_hours,
+        alert_pair_cooldown_minutes=alert_pair_cooldown_minutes,
         alert_pair_rearm_delta=alert_pair_rearm_delta,
         kelly_fraction=kelly_fraction,
         enforce_taker_depth=enforce_taker_depth,

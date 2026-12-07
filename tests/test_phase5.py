@@ -110,7 +110,7 @@ class Phase5Tests(unittest.TestCase):
             {"SPREAD_ALERT_URL": "ftp://bad.host"},
             {"SPREAD_KELLY_FRACTION": "0"},
             {"SPREAD_KELLY_FRACTION": "1.5"},
-            {"SPREAD_ALERT_COOLDOWN_MINUTES": "0"},
+            {"SPREAD_ALERT_COOLDOWN_MINUTES": "-1"},
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):

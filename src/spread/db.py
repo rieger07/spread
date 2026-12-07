@@ -636,6 +636,15 @@ def set_edge_status(ticker: str, status: str, side: str | None = None) -> None:
             )
 
 
+def get_dismissed_edge_keys() -> set[tuple[str, str]]:
+    """Return (kalshi_ticker, SIDE) tuples currently marked dismissed."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT kalshi_ticker, UPPER(side) AS side FROM edges WHERE status = 'dismissed'"
+        ).fetchall()
+    return {(str(r["kalshi_ticker"]), str(r["side"])) for r in rows}
+
+
 def _pair_field(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
@@ -871,6 +880,15 @@ def set_pair_status(pair_key: str, status: str) -> None:
             "UPDATE pair_opportunities SET status = ?, updated_at = ? WHERE pair_key = ?",
             (status, now, pair_key),
         )
+
+
+def get_dismissed_pair_keys() -> set[str]:
+    """Return pair_keys currently marked dismissed."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT pair_key FROM pair_opportunities WHERE status = 'dismissed'"
+        ).fetchall()
+    return {str(r["pair_key"]) for r in rows}
 
 
 def get_active_ticker_contracts(mode: str, tickers: list[str]) -> dict[str, Decimal]:

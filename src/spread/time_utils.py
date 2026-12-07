@@ -202,6 +202,78 @@ def format_display_short_ts(raw: Any, tz_name: str | None = None) -> str:
     return dt_utc.astimezone(tz).strftime("%b %-d, %-I:%M %p %Z")
 
 
+def format_countdown_hours(hours: float | None) -> str:
+    """Format hours until start into a concise human countdown ('6h 20m', '18h', '3d 4h', '6d')."""
+    if hours is None:
+        return ""
+    if hours <= 0.0:
+        return "Live/Soon"
+    if hours < 1.0:
+        return f"{max(1, int(round(hours * 60.0)))}m"
+    if hours < 24.0:
+        total_mins = int(round(hours * 60.0))
+        whole_h, rem_m = divmod(total_mins, 60)
+        if whole_h >= 24:
+            return "1d"
+        if whole_h < 12 and rem_m > 0:
+            return f"{whole_h}h {rem_m}m"
+        return f"{whole_h}h"
+    if hours < 96.0:
+        total_hrs = int(round(hours))
+        days, rem_h = divmod(total_hrs, 24)
+        if rem_h > 0 and days < 4:
+            return f"{days}d {rem_h}h"
+        return f"{days}d"
+    return f"{int(round(hours / 24.0))}d"
+
+
+def resolve_event_timing(
+    commence_time: Any = None,
+    *,
+    fallback_hours: float | None = None,
+    now: datetime | None = None,
+    tz_name: str | None = None,
+) -> dict[str, Any]:
+    """Resolve hours_until, countdown, formatted start timestamp, and past-start status."""
+    ref_now = now or datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    else:
+        ref_now = ref_now.astimezone(UTC)
+
+    dt_utc = parse_utc_dt(commence_time)
+    if dt_utc is not None:
+        hours_until = (dt_utc - ref_now).total_seconds() / 3600.0
+        is_past = hours_until <= 0.0
+        countdown = format_countdown_hours(hours_until)
+        local_display = format_display_event_dt(dt_utc, tz_name=tz_name)
+        summary = (
+            f"Starts Live/Soon · {local_display}"
+            if is_past
+            else f"Starts in {countdown} · {local_display}"
+        )
+    elif fallback_hours is not None:
+        hours_until = float(fallback_hours)
+        is_past = False
+        countdown = format_countdown_hours(hours_until) if hours_until > 0.0 else ""
+        local_display = ""
+        summary = f"Lockup ~{countdown}" if countdown else ""
+    else:
+        hours_until = None
+        is_past = False
+        countdown = ""
+        local_display = ""
+        summary = ""
+
+    return {
+        "hours_until": hours_until,
+        "countdown": countdown,
+        "local_display": local_display,
+        "is_past": is_past,
+        "summary": summary,
+    }
+
+
 def display_date_of(raw: Any, tz_name: str | None = None) -> date | None:
     """Return the calendar date of `raw` in the display timezone."""
     dt_utc = parse_utc_dt(raw)

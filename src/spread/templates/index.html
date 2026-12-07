@@ -544,6 +544,13 @@
             document.getElementById("alerts-config-modal")?.close();
         }
 
+        function useCurrentOriginForAlerts() {
+            const input = document.getElementById("alert-public-url");
+            if (input && window.location && window.location.origin) {
+                input.value = window.location.origin;
+            }
+        }
+
         async function openSettingsModal() {
             const modal = document.getElementById("settings-modal");
             const bodyEl = document.getElementById("settings-modal-body");
@@ -1221,6 +1228,44 @@
         document.addEventListener("htmx:sendError", () => {
             _preSwapEdgeSnapshot = null;
         });
+
+        function focusAlertedCard() {
+            const url = new URL(window.location);
+            const focusId = url.searchParams.get("focus");
+            if (!focusId) return;
+            url.searchParams.delete("focus");
+            window.history.replaceState({}, "", url);
+
+            const targetEl = document.getElementById(focusId);
+            if (targetEl) {
+                if (typeof targetEl.scrollIntoView === "function") {
+                    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                }
+                flashElement(targetEl, "up", true);
+                return;
+            }
+
+            const viewContent = document.getElementById("view-content");
+            if (!viewContent) return;
+            const notice = document.createElement("div");
+            notice.className = "mb-3 px-3 py-2 rounded-lg bg-amber-950/70 border border-amber-800/70 text-xs font-mono text-amber-300 flex items-center justify-between gap-2";
+            const msg = document.createElement("span");
+            msg.textContent = "Alerted opportunity is no longer open (expired or repriced).";
+            const closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.className = "text-xs text-zinc-400 hover:text-zinc-200 px-1";
+            closeBtn.textContent = "×";
+            closeBtn.addEventListener("click", () => notice.remove());
+            notice.appendChild(msg);
+            notice.appendChild(closeBtn);
+            viewContent.prepend(notice);
+        }
+
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", focusAlertedCard);
+        } else {
+            focusAlertedCard();
+        }
     </script>
 </body>
 

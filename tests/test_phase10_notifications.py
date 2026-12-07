@@ -23,6 +23,7 @@ from spread import (
     quoter,
     security,
     stream,
+    time_utils,
     watcher,
 )
 from spread.app import app
@@ -51,12 +52,14 @@ class Phase10NotificationsTests(unittest.TestCase):
         self._orig_alerts_enabled = alerts.alert_manager.enabled
         self._orig_alert_provider = alerts.ALERT_PROVIDER
         self._orig_alert_url = alerts.ALERT_URL
+        self._orig_public_url = alerts.PUBLIC_URL
         self._orig_alert_token = alerts.ALERT_TOKEN
         self._orig_tg_token = alerts.ALERT_TELEGRAM_TOKEN
         self._orig_tg_chat = alerts.ALERT_TELEGRAM_CHAT_ID
         self._orig_alert_min = alerts.ALERT_MIN_EDGE
         self._orig_alert_cooldown = alerts.ALERT_COOLDOWN_MINUTES
         self._orig_alert_rearm = alerts.ALERT_REARM_DELTA
+        self._orig_edge_max_lock = alerts.ALERT_EDGE_MAX_LOCKUP_HOURS
         self._orig_ws_fair_age = alerts.ALERT_WS_MAX_FAIR_AGE_MINS
         self._orig_quiet_hours = alerts.ALERT_QUIET_HOURS
         self._orig_ws_outage = alerts.ALERT_WS_OUTAGE_SECONDS
@@ -66,6 +69,7 @@ class Phase10NotificationsTests(unittest.TestCase):
         self._orig_pair_min_vol = alerts.ALERT_PAIR_MIN_VOLUME
         self._orig_pair_max_spd = alerts.ALERT_PAIR_MAX_SPREAD_CENTS
         self._orig_pair_max_lock = alerts.ALERT_PAIR_MAX_LOCKUP_HOURS
+        self._orig_pair_cooldown = alerts.ALERT_PAIR_COOLDOWN_MINUTES
         self._orig_pair_rearm = alerts.ALERT_PAIR_REARM_DELTA
         self._orig_cat_flags = dict(alerts.DEFAULT_CATEGORY_FLAGS)
 
@@ -95,12 +99,14 @@ class Phase10NotificationsTests(unittest.TestCase):
         alerts.alert_manager.enabled = True
         alerts.ALERT_PROVIDER = "ntfy"
         alerts.ALERT_URL = "https://ntfy.example.com/spread"
+        alerts.PUBLIC_URL = ""
         alerts.ALERT_TOKEN = ""
         alerts.ALERT_TELEGRAM_TOKEN = ""
         alerts.ALERT_TELEGRAM_CHAT_ID = ""
         alerts.ALERT_MIN_EDGE = 0.035
         alerts.ALERT_COOLDOWN_MINUTES = 60
         alerts.ALERT_REARM_DELTA = 0.02
+        alerts.ALERT_EDGE_MAX_LOCKUP_HOURS = 48.0
         alerts.ALERT_WS_MAX_FAIR_AGE_MINS = 30
         alerts.ALERT_QUIET_HOURS = ""
         alerts.ALERT_WS_OUTAGE_SECONDS = 60
@@ -110,6 +116,7 @@ class Phase10NotificationsTests(unittest.TestCase):
         alerts.ALERT_PAIR_MIN_VOLUME = 50.0
         alerts.ALERT_PAIR_MAX_SPREAD_CENTS = 10.0
         alerts.ALERT_PAIR_MAX_LOCKUP_HOURS = 168.0
+        alerts.ALERT_PAIR_COOLDOWN_MINUTES = 360
         alerts.ALERT_PAIR_REARM_DELTA = 0.02
         alerts.DEFAULT_CATEGORY_FLAGS.update({k: True for k in self._orig_cat_flags})
 
@@ -143,12 +150,14 @@ class Phase10NotificationsTests(unittest.TestCase):
         alerts.alert_manager.enabled = self._orig_alerts_enabled
         alerts.ALERT_PROVIDER = self._orig_alert_provider
         alerts.ALERT_URL = self._orig_alert_url
+        alerts.PUBLIC_URL = self._orig_public_url
         alerts.ALERT_TOKEN = self._orig_alert_token
         alerts.ALERT_TELEGRAM_TOKEN = self._orig_tg_token
         alerts.ALERT_TELEGRAM_CHAT_ID = self._orig_tg_chat
         alerts.ALERT_MIN_EDGE = self._orig_alert_min
         alerts.ALERT_COOLDOWN_MINUTES = self._orig_alert_cooldown
         alerts.ALERT_REARM_DELTA = self._orig_alert_rearm
+        alerts.ALERT_EDGE_MAX_LOCKUP_HOURS = self._orig_edge_max_lock
         alerts.ALERT_WS_MAX_FAIR_AGE_MINS = self._orig_ws_fair_age
         alerts.ALERT_QUIET_HOURS = self._orig_quiet_hours
         alerts.ALERT_WS_OUTAGE_SECONDS = self._orig_ws_outage
@@ -158,6 +167,7 @@ class Phase10NotificationsTests(unittest.TestCase):
         alerts.ALERT_PAIR_MIN_VOLUME = self._orig_pair_min_vol
         alerts.ALERT_PAIR_MAX_SPREAD_CENTS = self._orig_pair_max_spd
         alerts.ALERT_PAIR_MAX_LOCKUP_HOURS = self._orig_pair_max_lock
+        alerts.ALERT_PAIR_COOLDOWN_MINUTES = self._orig_pair_cooldown
         alerts.ALERT_PAIR_REARM_DELTA = self._orig_pair_rearm
         alerts.DEFAULT_CATEGORY_FLAGS.clear()
         alerts.DEFAULT_CATEGORY_FLAGS.update(self._orig_cat_flags)
@@ -439,7 +449,7 @@ class Phase10NotificationsTests(unittest.TestCase):
         self.assertEqual(captured[0][1]["priority"], "high")
         self.assertEqual(captured[0][1]["tags"], "moneybag")
         self.assertEqual(captured[1][1]["priority"], "default")
-        self.assertEqual(captured[1][1]["tags"], "scales")
+        self.assertEqual(captured[1][1]["tags"], "dart")
 
         # Duplicate suppressed, EV jump >= rearm_delta (0.02) re-arms
         self.assertEqual(alerts.alert_manager.notify_pairs([liquid_middle], http_client=client), 0)
@@ -904,6 +914,468 @@ class Phase10NotificationsTests(unittest.TestCase):
                 self.assertTrue(watcher.pair_watcher_controller.enabled)
                 self.assertFalse(alerts.alert_manager.category_enabled("pairs"))
                 self.assertAlmostEqual(alerts.alert_manager.get_min_edge(), 0.05)
+
+    def test_countdown_formatting_and_config_defaults(self) -> None:
+        self.assertEqual(time_utils.format_countdown_hours(None), "")
+        self.assertEqual(time_utils.format_countdown_hours(0.0), "Live/Soon")
+        self.assertEqual(time_utils.format_countdown_hours(-0.5), "Live/Soon")
+        self.assertEqual(time_utils.format_countdown_hours(0.5), "30m")
+        self.assertEqual(time_utils.format_countdown_hours(6.3333), "6h 20m")
+        self.assertEqual(time_utils.format_countdown_hours(18.2), "18h")
+        self.assertEqual(time_utils.format_countdown_hours(52.0), "2d 4h")
+        self.assertEqual(time_utils.format_countdown_hours(144.0), "6d")
+
+        ref_now = datetime(2026, 12, 7, 16, 30, tzinfo=UTC)
+        db.set_app_setting("display_timezone", "America/New_York")
+        future_start = (ref_now + timedelta(hours=6, minutes=20)).isoformat()
+        timing = time_utils.resolve_event_timing(future_start, now=ref_now)
+        self.assertFalse(timing["is_past"])
+        self.assertEqual(timing["countdown"], "6h 20m")
+        self.assertIn("Starts in 6h 20m", timing["summary"])
+        self.assertIn("EST", timing["summary"])
+
+        past_timing = time_utils.resolve_event_timing(
+            (ref_now - timedelta(minutes=15)).isoformat(), now=ref_now
+        )
+        self.assertTrue(past_timing["is_past"])
+        self.assertIn("Starts Live/Soon", past_timing["summary"])
+
+        fb_timing = time_utils.resolve_event_timing(None, fallback_hours=12.0, now=ref_now)
+        self.assertFalse(fb_timing["is_past"])
+        self.assertEqual(fb_timing["countdown"], "12h")
+        self.assertEqual(fb_timing["summary"], "Lockup ~12h")
+
+        defaults = config.load_settings(env={})
+        self.assertEqual(defaults.public_url, "")
+        self.assertEqual(defaults.alert_pair_max_lockup_hours, 24.0)
+        self.assertEqual(defaults.alert_edge_max_lockup_hours, 48.0)
+        self.assertEqual(defaults.alert_pair_cooldown_minutes, 360)
+
+        custom = config.load_settings(
+            env={
+                "SPREAD_PUBLIC_URL": "https://spread.example.com/",
+                "SPREAD_ALERT_COOLDOWN_MINUTES": "0",
+                "SPREAD_ALERT_PAIR_COOLDOWN_MINUTES": "180",
+                "SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS": "36",
+            }
+        )
+        self.assertEqual(custom.public_url, "https://spread.example.com")
+        self.assertEqual(custom.alert_cooldown_minutes, 0)
+        self.assertEqual(custom.alert_pair_cooldown_minutes, 180)
+        self.assertEqual(custom.alert_edge_max_lockup_hours, 36.0)
+
+        for bad_url in ("ftp://spread.example.com", "spread.example.com", "https://"):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    config.load_settings(env={"SPREAD_PUBLIC_URL": bad_url})
+
+    def test_pair_maker_arb_filtering_game_consolidation_cooldown_and_dismissed(self) -> None:
+        captured: list[tuple[str, dict[str, str], bytes]] = []
+        client = self._mock_transport(captured)
+        now = datetime(2026, 12, 7, 16, 30, tzinfo=UTC)
+        db.set_app_setting("display_timezone", "America/New_York")
+        alerts.ALERT_PAIR_MAX_LOCKUP_HOURS = 24.0
+        alerts.ALERT_PAIR_COOLDOWN_MINUTES = 360
+        alerts.PUBLIC_URL = "https://spread.example.com"
+
+        in_6h = (now + timedelta(hours=6, minutes=20)).isoformat()
+        in_6d = (now + timedelta(days=6)).isoformat()
+
+        # Illiquid strict maker arb (Vol 13, +1.0%) must be filtered out
+        illiquid_maker_arb = SimpleNamespace(
+            pair_key="ml_parity:KXNBAGAME-26DEC07ATLPOR-ATL:NO:KXNBAGAME-26DEC07ATLPOR-POR:NO",
+            pair_type="ml_parity",
+            sport="NBA",
+            matchup="Atlanta vs Portland",
+            commence_time=in_6h,
+            leg1_ticker="KXNBAGAME-26DEC07ATLPOR-ATL",
+            leg1_side="NO",
+            leg1_label="Atlanta ML",
+            leg1_maker_price=0.45,
+            leg1_ask=0.46,
+            leg2_ticker="KXNBAGAME-26DEC07ATLPOR-POR",
+            leg2_side="NO",
+            leg2_label="Portland ML",
+            leg2_maker_price=0.52,
+            leg2_ask=0.53,
+            middle_label="Dual-ticker ML parity (NO+NO complementary $1.00 payout)",
+            middle_prior_prob=0.0,
+            maker_floor_pnl=0.01,
+            maker_middle_ev=0.01,
+            taker_floor_pnl=-0.01,
+            is_strict_taker_arb=False,
+            is_strict_maker_arb=True,
+            min_volume=13.0,
+            max_spread_cents=2.0,
+            lockup_hours=6.3,
+        )
+        # Liquid high-EV strict maker arb alerts cleanly with (fill risk) and no (Prior 0.0%)
+        liquid_maker_arb = SimpleNamespace(
+            **{
+                **illiquid_maker_arb.__dict__,
+                "pair_key": "ml_parity:KXNBAGAME-26DEC07LALUTA-LAL:NO:KXNBAGAME-26DEC07LALUTA-UTA:NO",
+                "matchup": "Los Angeles L vs Utah",
+                "leg1_ticker": "KXNBAGAME-26DEC07LALUTA-LAL",
+                "leg2_ticker": "KXNBAGAME-26DEC07LALUTA-UTA",
+                "maker_floor_pnl": 0.04,
+                "maker_middle_ev": 0.04,
+                "min_volume": 250.0,
+            }
+        )
+        # Far-future NFL game (+6d > 24h) is suppressed by default max_lockup=24h
+        far_nfl = SimpleNamespace(
+            pair_key="spread_condor:KXNFLSPREAD-26DEC13LARSF-SF2:YES:KXNFLSPREAD-26DEC13LARSF-SF4:NO",
+            pair_type="spread_condor",
+            sport="NFL",
+            matchup="Los Angeles R vs San Francisco",
+            commence_time=in_6d,
+            leg1_ticker="KXNFLSPREAD-26DEC13LARSF-SF2",
+            leg1_side="YES",
+            leg1_label="San Francisco -2.5",
+            leg1_maker_price=0.63,
+            leg1_ask=0.64,
+            leg2_ticker="KXNFLSPREAD-26DEC13LARSF-SF4",
+            leg2_side="NO",
+            leg2_label="San Francisco -4.5",
+            leg2_maker_price=0.44,
+            leg2_ask=0.45,
+            middle_label="San Francisco wins by 3–4 (NFL key # window · Historical Margin Prior)",
+            middle_prior_prob=0.13,
+            maker_floor_pnl=-0.09,
+            maker_middle_ev=0.04,
+            taker_floor_pnl=-0.11,
+            is_strict_taker_arb=False,
+            is_strict_maker_arb=False,
+            min_volume=1036.0,
+            max_spread_cents=1.0,
+            lockup_hours=144.0,
+            rr_ratio=10.1,
+        )
+
+        # Two overlapping pairs on the SAME NBA game -> consolidate to highest EV (4% condor > 3% ladder)
+        nba_ladder = SimpleNamespace(
+            **{
+                **far_nfl.__dict__,
+                "pair_key": "spread_ladder_middle:KXNBASPREAD-26DEC07NYKCHA-NYK2:YES:KXNBASPREAD-26DEC07NYKCHA-NYK3:NO",
+                "pair_type": "spread_ladder_middle",
+                "sport": "NBA",
+                "matchup": "New York vs Charlotte",
+                "commence_time": in_6h,
+                "leg1_ticker": "KXNBASPREAD-26DEC07NYKCHA-NYK2",
+                "leg2_ticker": "KXNBASPREAD-26DEC07NYKCHA-NYK3",
+                "middle_label": "New York wins by exactly 3 (NBA key margin · Historical Margin Prior)",
+                "middle_prior_prob": 0.09,
+                "maker_floor_pnl": -0.06,
+                "maker_middle_ev": 0.032,
+                "lockup_hours": 6.3,
+                "rr_ratio": 15.6,
+            }
+        )
+        nba_condor = SimpleNamespace(
+            **{
+                **nba_ladder.__dict__,
+                "pair_key": "spread_condor:KXNBASPREAD-26DEC07NYKCHA-NYK2:YES:KXNBASPREAD-26DEC07NYKCHA-NYK4:NO",
+                "pair_type": "spread_condor",
+                "leg2_ticker": "KXNBASPREAD-26DEC07NYKCHA-NYK4",
+                "middle_label": "New York wins by 3–4 (2-pt Condor · Historical Margin Prior)",
+                "middle_prior_prob": 0.13,
+                "maker_floor_pnl": -0.09,
+                "maker_middle_ev": 0.045,
+                "rr_ratio": 10.1,
+            }
+        )
+
+        sent = alerts.alert_manager.notify_pairs(
+            [illiquid_maker_arb, liquid_maker_arb, far_nfl, nba_ladder, nba_condor],
+            http_client=client,
+            now=now,
+        )
+        self.assertEqual(sent, 2)
+
+        # Verify liquid_maker_arb formatting & deduplicated Kalshi action
+        maker_hdrs = captured[0][1]
+        maker_body = captured[0][2].decode("utf-8")
+        self.assertIn("in 6h 20m", maker_hdrs["title"])
+        self.assertIn("tab=leads", maker_hdrs["click"])
+        self.assertIn("lead_mode=pairs", maker_hdrs["click"])
+        self.assertIn("Open in Spread", maker_hdrs["actions"])
+        self.assertEqual(maker_hdrs["actions"].count("Open on Kalshi"), 1)
+        self.assertIn("Starts in 6h 20m", maker_body)
+        self.assertIn("(fill risk)", maker_body)
+        self.assertNotIn("Prior 0.0%", maker_body)
+
+        # Verify consolidated NBA game alert
+        condor_hdrs = captured[1][1]
+        condor_body = captured[1][2].decode("utf-8")
+        self.assertIn("CONDOR | in 6h 20m", condor_hdrs["title"])
+        self.assertEqual(condor_hdrs["tags"], "dart")
+        self.assertIn("Floor -$0.09 | EV +$0.04 | R:R 10.1:1 | Vol 1.0k | Spd 1c", condor_body)
+        self.assertNotIn("$-0.09", condor_body)
+        self.assertNotIn("Historical Margin Prior", condor_body)
+        self.assertIn("(Prior 13.0%)", condor_body)
+        self.assertIn("+1 other pair on this game in Spread", condor_body)
+
+        # Different strike on same game is blocked by per-game dedup within cooldown (360m)
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs(
+                [nba_ladder], http_client=client, now=now + timedelta(minutes=65)
+            ),
+            0,
+        )
+        # Re-sends once pair_cooldown_minutes (360m) elapses
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs(
+                [nba_ladder], http_client=client, now=now + timedelta(minutes=365)
+            ),
+            1,
+        )
+
+        # pair_cooldown_minutes=0 suppresses forever unless EV jumps by >= rearm_delta
+        alerts.ALERT_PAIR_COOLDOWN_MINUTES = 0
+        later_pair = SimpleNamespace(
+            **{
+                **nba_ladder.__dict__,
+                "pair_key": "spread_ladder_middle:KXNBASPREAD-26DEC08BOSMIA-BOS2:YES:KXNBASPREAD-26DEC08BOSMIA-BOS3:NO",
+                "matchup": "Boston vs Miami",
+                "commence_time": (now + timedelta(hours=20)).isoformat(),
+                "leg1_ticker": "KXNBASPREAD-26DEC08BOSMIA-BOS2",
+                "leg2_ticker": "KXNBASPREAD-26DEC08BOSMIA-BOS3",
+                "maker_middle_ev": 0.04,
+                "lockup_hours": 20.0,
+            }
+        )
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs([later_pair], http_client=client, now=now),
+            1,
+        )
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs(
+                [later_pair], http_client=client, now=now + timedelta(hours=12)
+            ),
+            0,
+        )
+        jumped_later = SimpleNamespace(**{**later_pair.__dict__, "maker_middle_ev": 0.065})
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs(
+                [jumped_later], http_client=client, now=now + timedelta(hours=12)
+            ),
+            1,
+        )
+
+        # Dismissed pair is never alerted again (even when fresh and in the future)
+        dism_pair = SimpleNamespace(
+            **{
+                **nba_condor.__dict__,
+                "pair_key": "spread_condor:KXNBASPREAD-26DEC08CHICLE-CHI2:YES:KXNBASPREAD-26DEC08CHICLE-CHI4:NO",
+                "matchup": "Chicago vs Cleveland",
+                "commence_time": (now + timedelta(hours=10)).isoformat(),
+                "leg1_ticker": "KXNBASPREAD-26DEC08CHICLE-CHI2",
+                "leg2_ticker": "KXNBASPREAD-26DEC08CHICLE-CHI4",
+                "maker_total_cost": 1.07,
+                "maker_total_fee": 0.02,
+                "taker_total_cost": 1.09,
+                "taker_total_fee": 0.04,
+                "taker_middle_ev": 0.02,
+                "lockup_hours": 10.0,
+            }
+        )
+        db.upsert_pair_opportunities([dism_pair])
+        db.set_pair_status(dism_pair.pair_key, "dismissed")
+        self.assertEqual(
+            alerts.alert_manager.notify_pairs([dism_pair], http_client=client, now=now),
+            0,
+        )
+
+    def test_directional_edges_timing_lockup_dismissed_and_deep_links(self) -> None:
+        captured: list[tuple[str, dict[str, str], bytes]] = []
+        client = self._mock_transport(captured)
+        now = datetime(2026, 12, 7, 16, 30, tzinfo=UTC)
+        db.set_app_setting("display_timezone", "America/New_York")
+        alerts.PUBLIC_URL = "https://spread.example.com"
+        alerts.ALERT_EDGE_MAX_LOCKUP_HOURS = 48.0
+
+        soon_opp = SimpleNamespace(
+            sport="NBA",
+            market_type="ML",
+            matchup="Hawks @ Trail Blazers",
+            commence_time=(now + timedelta(hours=5)).isoformat(),
+            team="Portland",
+            kalshi_ticker="KXNBAGAME-26DEC07ATLPOR-POR",
+            side="YES",
+            kalshi_ask=0.48,
+            fair_prob=0.55,
+            net_edge=0.05,
+            maker_net_edge=0.07,
+            book_source="sharp (pinnacle)",
+            volume=420.0,
+        )
+        far_opp = SimpleNamespace(
+            **{
+                **soon_opp.__dict__,
+                "kalshi_ticker": "KXNFLGAME-26DEC14LARSF-SF",
+                "commence_time": (now + timedelta(days=6)).isoformat(),
+            }
+        )
+        past_opp = SimpleNamespace(
+            **{
+                **soon_opp.__dict__,
+                "kalshi_ticker": "KXNBAGAME-26DEC07PAST-BOS",
+                "commence_time": (now - timedelta(minutes=10)).isoformat(),
+            }
+        )
+        dismissed_opp = SimpleNamespace(
+            **{
+                **soon_opp.__dict__,
+                "kalshi_ticker": "KXNBAGAME-26DEC07DISM-BOS",
+            }
+        )
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                    kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume, status, updated_at
+                ) VALUES (?, 'YES', 'NBA', 'ML', 'A @ B', ?, 'BOS', 0.48, 0.55, 0.02, 0.05, 'pinnacle', 100, 'dismissed', ?)
+                """,
+                (dismissed_opp.kalshi_ticker, soon_opp.commence_time, now.isoformat()),
+            )
+
+        sent = alerts.alert_manager.notify_edges(
+            [soon_opp, far_opp, past_opp, dismissed_opp],
+            now=now,
+            http_client=client,
+        )
+        self.assertEqual(sent, 1)
+        hdrs = captured[0][1]
+        body = captured[0][2].decode("utf-8")
+        self.assertIn("[NBA ML | in 5h]", hdrs["title"])
+        self.assertEqual(
+            hdrs["click"],
+            "https://spread.example.com/?tab=leads&lead_mode=directional&focus=card-KXNBAGAME-26DEC07ATLPOR-POR-YES",
+        )
+        self.assertIn("Open in Spread", hdrs["actions"])
+        self.assertIn("Open on Kalshi", hdrs["actions"])
+        self.assertIn("Starts in 5h", body)
+        self.assertIn("Source: sharp (pinnacle) · Vol 420", body)
+
+        # Discord, Telegram, Webhook, and test alert all include click URL cleanly
+        alerts.ALERT_PROVIDER = "discord"
+        alerts.ALERT_URL = "https://discord.example.com/hook"
+        self.assertTrue(alerts.alert_manager.send_test_alert(http_client=client)["sent"])
+        self.assertIn(b"[Open in Spread](https://spread.example.com/)", captured[-1][2])
+
+        alerts.ALERT_PROVIDER = "telegram"
+        alerts.ALERT_TELEGRAM_TOKEN = "bot"
+        alerts.ALERT_TELEGRAM_CHAT_ID = "1"
+        self.assertTrue(alerts.alert_manager.send_test_alert(http_client=client)["sent"])
+        self.assertIn(b"https://spread.example.com/", captured[-1][2])
+
+        alerts.ALERT_PROVIDER = "webhook"
+        alerts.ALERT_URL = "https://hooks.example.com/spread"
+        self.assertTrue(alerts.alert_manager.send_test_alert(http_client=client)["sent"])
+        wh = json.loads(captured[-1][2].decode("utf-8"))
+        self.assertEqual(wh["url"], "https://spread.example.com/")
+
+    def test_deep_link_next_redirect_and_alerts_config_new_fields(self) -> None:
+        secret = "s" * 48
+        pw_hash = security.hash_password("owner-pass-123")
+        env = {
+            "SPREAD_AUTH_MODE": "password",
+            "SPREAD_SECRET_KEY": secret,
+            "SPREAD_ADMIN_PASSWORD_HASH": pw_hash,
+            "SPREAD_COOKIE_SECURE": "false",
+            "SPREAD_DISABLE_STREAM": "true",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with TestClient(app, client=("127.0.0.1", 50000), follow_redirects=False) as client:
+                # Root still redirects strictly to /login
+                r_root = client.get("/")
+                self.assertEqual(r_root.status_code, 303)
+                self.assertEqual(r_root.headers["location"], "/login")
+
+                # Deep link preserves ?next= across /login
+                deep_path = "/?tab=leads&lead_mode=pairs&focus=pair-card-abc"
+                r_deep = client.get(deep_path)
+                self.assertEqual(r_deep.status_code, 303)
+                self.assertIn("/login?next=", r_deep.headers["location"])
+
+                login_resp = client.get(r_deep.headers["location"])
+                self.assertEqual(login_resp.status_code, 200)
+                csrf = login_resp.text.split('name="csrf_token" value="')[1].split('"')[0]
+                next_val = login_resp.text.split('name="next" value="')[1].split('"')[0]
+                self.assertIn("focus=pair-card-abc", next_val)
+
+                # Malicious open-redirect targets are sanitized back to "/"
+                for bad_next in ("//evil.com", "https://evil.com", "/login", "foo\nbar"):
+                    self.assertEqual(security.sanitize_next_path(bad_next), "")
+                ok_bad = client.post(
+                    "/login",
+                    data={
+                        "password": "owner-pass-123",
+                        "csrf_token": csrf,
+                        "next": "https://evil.com/phish",
+                    },
+                )
+                self.assertEqual(ok_bad.status_code, 303)
+                self.assertEqual(ok_bad.headers["location"], "/")
+
+                # Valid deep-link redirect succeeds
+                client.cookies.clear()
+                login_resp2 = client.get(r_deep.headers["location"])
+                csrf2 = login_resp2.text.split('name="csrf_token" value="')[1].split('"')[0]
+                ok_deep = client.post(
+                    "/login",
+                    data={
+                        "password": "owner-pass-123",
+                        "csrf_token": csrf2,
+                        "next": deep_path,
+                    },
+                )
+                self.assertEqual(ok_deep.status_code, 303)
+                self.assertEqual(ok_deep.headers["location"], deep_path)
+
+                dash = client.get(deep_path)
+                self.assertEqual(dash.status_code, 200)
+                self.assertIn("focusAlertedCard", dash.text)
+                page_csrf = dash.text.split('"X-CSRF-Token": "')[1].split('"')[0]
+
+                # Invalid public_url rejected inline
+                bad_cfg = client.post(
+                    "/alerts/config",
+                    data={"enabled": "true", "public_url": "ftp://bad.local"},
+                    headers={"X-CSRF-Token": page_csrf},
+                )
+                self.assertEqual(bad_cfg.status_code, 200)
+                self.assertIn("Spread App URL must be a valid http:// or https:// URL", bad_cfg.text)
+
+                # Save new config fields
+                good_cfg = client.post(
+                    "/alerts/config",
+                    data={
+                        "enabled": "true",
+                        "public_url": "https://spread.example.com/",
+                        "min_edge_pct": "4.0",
+                        "cooldown_minutes": "0",
+                        "edge_max_lockup_hours": "36",
+                        "ws_max_fair_age_mins": "20",
+                        "pair_min_ev_pct": "3.5",
+                        "pair_min_volume": "100",
+                        "pair_max_spread_cents": "5",
+                        "pair_max_lockup_hours": "24",
+                        "pair_cooldown_minutes": "240",
+                    },
+                    headers={"X-CSRF-Token": page_csrf},
+                )
+                self.assertEqual(good_cfg.status_code, 200)
+                self.assertIn("Saved!", good_cfg.text)
+                self.assertEqual(alerts.alert_manager.get_public_url(), "https://spread.example.com")
+                self.assertEqual(alerts.alert_manager.get_cooldown_minutes(), 0)
+                self.assertEqual(alerts.alert_manager.get_edge_max_lockup_hours(), 36.0)
+                self.assertEqual(alerts.alert_manager.get_pair_cooldown_minutes(), 240)
+                self.assertEqual(
+                    alerts.alert_manager.build_app_url("/?tab=positions"),
+                    "https://spread.example.com/?tab=positions",
+                )
 
 
 if __name__ == "__main__":

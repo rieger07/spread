@@ -3,29 +3,38 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
 from spread import db
 from spread.config import settings, validate_quiet_hours
 from spread.strategy import STRATEGIES, kalshi_fee_per_contract
-from spread.time_utils import get_display_timezone_name, get_timezone_abbr, get_zoneinfo
+from spread.time_utils import (
+    get_display_timezone_name,
+    get_timezone_abbr,
+    get_zoneinfo,
+    resolve_event_timing,
+)
 
 logger = logging.getLogger(__name__)
 
 ALERTS_ENABLED = settings.alerts_enabled
 ALERT_PROVIDER = settings.alert_provider
 ALERT_URL = settings.alert_url
+PUBLIC_URL = settings.public_url
 ALERT_TOKEN = settings.alert_token
 ALERT_TELEGRAM_TOKEN = settings.alert_telegram_token
 ALERT_TELEGRAM_CHAT_ID = settings.alert_telegram_chat_id
 ALERT_MIN_EDGE = settings.alert_min_edge
 ALERT_COOLDOWN_MINUTES = settings.alert_cooldown_minutes
 ALERT_REARM_DELTA = settings.alert_rearm_delta
+ALERT_EDGE_MAX_LOCKUP_HOURS = settings.alert_edge_max_lockup_hours
 
 ALERT_WS_MAX_FAIR_AGE_MINS = settings.alert_ws_max_fair_age_mins
 ALERT_QUIET_HOURS = settings.alert_quiet_hours
@@ -36,6 +45,7 @@ ALERT_PAIR_MIN_EV = settings.alert_pair_min_ev
 ALERT_PAIR_MIN_VOLUME = settings.alert_pair_min_volume
 ALERT_PAIR_MAX_SPREAD_CENTS = settings.alert_pair_max_spread_cents
 ALERT_PAIR_MAX_LOCKUP_HOURS = settings.alert_pair_max_lockup_hours
+ALERT_PAIR_COOLDOWN_MINUTES = settings.alert_pair_cooldown_minutes
 ALERT_PAIR_REARM_DELTA = settings.alert_pair_rearm_delta
 
 VALID_PRIORITIES = ("low", "default", "high", "urgent")
@@ -56,7 +66,7 @@ ALERT_CATEGORIES: tuple[dict[str, str], ...] = (
     {
         "key": "pairs",
         "label": "0-Credit Pairs & Arbs",
-        "description": "Strict arbs and liquid +EV middles/condors",
+        "description": "Strict taker arbs and liquid +EV maker arbs/middles/condors",
         "default_priority": "high",
     },
     {
@@ -125,7 +135,7 @@ EVENT_TO_CATEGORY: dict[str, str] = {
 _DEFAULT_TAGS: dict[str, str] = {
     "edge": "chart_with_upwards_trend",
     "ws_edge": "chart_with_upwards_trend",
-    "pair": "scales",
+    "pair": "dart",
     "fill": "white_check_mark",
     "order_cancel": "x",
     "settlement": "trophy",
@@ -185,6 +195,113 @@ def _parse_int_pref(prefs: dict[str, str], key: str, default: int) -> int:
         return int(float(raw))
     except ValueError:
         return int(default)
+
+
+def _ascii_header(value: str) -> str:
+    """Normalize HTTP header strings to safe single-line ASCII for ntfy."""
+    cleaned = (
+        str(value or "")
+        .replace("·", "|")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("¢", "c")
+        .replace("’", "'")
+        .replace("“", '"')
+        .replace("”", '"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+    ascii_text = cleaned.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_text).strip()
+
+
+def _sanitize_ntfy_action_label(label: str) -> str:
+    """Ensure ntfy Actions button labels contain no header delimiters or non-ASCII."""
+    cleaned = _ascii_header(label).replace(",", " ").replace(";", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _validate_public_url(raw: str | None) -> str:
+    """Validate optional http(s) base URL for deep-linking alerts into Spread."""
+    text = str(raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if any(ch.isspace() for ch in text) or any(ord(ch) < 32 for ch in text):
+        raise ValueError("Spread App URL must be a valid http:// or https:// URL")
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Spread App URL must be a valid http:// or https:// URL")
+    return text
+
+
+def _card_dom_id(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(raw or ""))
+
+
+def _format_signed_dollars(val: float) -> str:
+    return f"+${val:.2f}" if val >= 0 else f"-${abs(val):.2f}"
+
+
+def _clean_pair_middle_label(
+    middle_label: str, prior_pct: float, pair_type: str
+) -> str:
+    cleaned = re.sub(r"\s+", " ", str(middle_label or "")).strip()
+    if pair_type == "ml_parity" or prior_pct <= 0.0:
+        return cleaned
+    cleaned = (
+        cleaned.replace(" · Historical Margin Prior", "")
+        .replace("Historical Margin Prior · ", "")
+        .replace(" (Historical Margin Prior)", "")
+        .replace("(Historical Margin Prior)", "")
+    )
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return f"{cleaned} (Prior {prior_pct:.1f}%)" if cleaned else f"Prior {prior_pct:.1f}%"
+
+
+def _pair_short_kind(
+    pair_type: str, *, is_strict_taker: bool, is_strict_maker: bool
+) -> str:
+    if is_strict_taker:
+        return "TAKER ARB"
+    if is_strict_maker:
+        return "MAKER ARB"
+    mapping = {
+        "spread_condor": "CONDOR",
+        "spread_ladder_middle": "LADDER MIDDLE",
+        "ml_spread_middle": "1-PT MIDDLE",
+        "ml_parity": "ML PARITY",
+    }
+    return mapping.get(pair_type, pair_type.replace("_", " ").upper())
+
+
+def _pair_game_dedup_key(opp: Any) -> str:
+    sport = str(getattr(opp, "sport", "") or "").strip().upper()
+    leg1_ticker = str(getattr(opp, "leg1_ticker", "") or "").strip()
+    gk = ""
+    if leg1_ticker and "-" in leg1_ticker:
+        from spread.pairs import _extract_game_key
+
+        gk = _extract_game_key({"ticker": leg1_ticker})
+    if not gk:
+        matchup = str(getattr(opp, "matchup", "") or "").strip().lower()
+        gk = matchup or str(getattr(opp, "pair_key", "") or "").strip()
+    return f"pair_game:{sport}:{gk}"
+
+
+def _kalshi_market_url(ticker: str | None) -> str | None:
+    clean = str(ticker or "").strip()
+    if not clean:
+        return None
+    from spread.kalshi import build_kalshi_market_url
+
+    return build_kalshi_market_url(clean)
+
+
+def _compact_vol(val: float) -> str:
+    from spread.options import format_compact_number
+
+    return format_compact_number(val)
 
 
 class AlertManager:
@@ -247,6 +364,40 @@ class AlertManager:
         eff = db.get_alert_preferences() if prefs is None else prefs
         return _parse_float_pref(eff, "min_edge", float(ALERT_MIN_EDGE))
 
+    def get_public_url(self, *, prefs: dict[str, str] | None = None) -> str:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        raw = eff["public_url"] if "public_url" in eff else PUBLIC_URL
+        try:
+            return _validate_public_url(raw)
+        except ValueError:
+            return ""
+
+    def build_app_url(
+        self, path_and_query: str = "/", *, prefs: dict[str, str] | None = None
+    ) -> str | None:
+        base = self.get_public_url(prefs=prefs)
+        if not base:
+            return None
+        path = path_and_query if str(path_and_query).startswith("/") else f"/{path_and_query}"
+        return f"{base}{path}"
+
+    def get_cooldown_minutes(self, *, prefs: dict[str, str] | None = None) -> int:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        return max(
+            0, _parse_int_pref(eff, "cooldown_minutes", int(ALERT_COOLDOWN_MINUTES))
+        )
+
+    def get_edge_max_lockup_hours(
+        self, *, prefs: dict[str, str] | None = None
+    ) -> float:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        return max(
+            0.0,
+            _parse_float_pref(
+                eff, "edge_max_lockup_hours", float(ALERT_EDGE_MAX_LOCKUP_HOURS)
+            ),
+        )
+
     def get_ws_max_fair_age_mins(self, *, prefs: dict[str, str] | None = None) -> int:
         eff = db.get_alert_preferences() if prefs is None else prefs
         return max(
@@ -285,6 +436,17 @@ class AlertManager:
             0.0,
             _parse_float_pref(
                 eff, "pair_max_lockup_hours", float(ALERT_PAIR_MAX_LOCKUP_HOURS)
+            ),
+        )
+
+    def get_pair_cooldown_minutes(
+        self, *, prefs: dict[str, str] | None = None
+    ) -> int:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        return max(
+            0,
+            _parse_int_pref(
+                eff, "pair_cooldown_minutes", int(ALERT_PAIR_COOLDOWN_MINUTES)
             ),
         )
 
@@ -372,6 +534,7 @@ class AlertManager:
             "enabled": self.enabled,
             "configured": self.is_configured(),
             "provider": cfg["provider"],
+            "public_url_configured": bool(self.get_public_url(prefs=prefs)),
             "min_edge_pct": round(self.get_min_edge(prefs=prefs) * 100.0, 1),
             "quiet_hours": self.get_quiet_hours(prefs=prefs),
             "display_timezone": tz_name,
@@ -394,7 +557,12 @@ class AlertManager:
         ]
         return {
             "enabled": self.enabled,
+            "public_url": self.get_public_url(prefs=prefs),
             "min_edge_pct": round(self.get_min_edge(prefs=prefs) * 100.0, 1),
+            "cooldown_minutes": self.get_cooldown_minutes(prefs=prefs),
+            "edge_max_lockup_hours": round(
+                self.get_edge_max_lockup_hours(prefs=prefs), 1
+            ),
             "ws_max_fair_age_mins": self.get_ws_max_fair_age_mins(prefs=prefs),
             "pair_min_ev_pct": round(self.get_pair_min_ev(prefs=prefs) * 100.0, 1),
             "pair_min_volume": int(round(self.get_pair_min_volume(prefs=prefs))),
@@ -404,6 +572,7 @@ class AlertManager:
             "pair_max_lockup_hours": round(
                 self.get_pair_max_lockup_hours(prefs=prefs), 1
             ),
+            "pair_cooldown_minutes": self.get_pair_cooldown_minutes(prefs=prefs),
             "quiet_hours": self.get_quiet_hours(prefs=prefs),
             "display_timezone": tz_name,
             "display_timezone_abbr": get_timezone_abbr(tz_name),
@@ -433,6 +602,11 @@ class AlertManager:
                 )
                 updates[ckey] = "true" if cval else "false"
 
+        if "public_url" in data:
+            updates["public_url"] = _validate_public_url(
+                str(data["public_url"]) if data["public_url"] is not None else ""
+            )
+
         if "min_edge_pct" in data:
             try:
                 pct = float(str(data["min_edge_pct"]).strip())
@@ -441,6 +615,24 @@ class AlertManager:
             if not (0.1 <= pct <= 99.0):
                 raise ValueError("Min Maker Edge % must be between 0.1 and 99.0")
             updates["min_edge"] = f"{pct / 100.0:.6f}"
+
+        if "cooldown_minutes" in data:
+            try:
+                cd_mins = int(str(data["cooldown_minutes"]).strip())
+            except ValueError as exc:
+                raise ValueError("Edge Cooldown (mins) must be an integer") from exc
+            if not (0 <= cd_mins <= 10080):
+                raise ValueError("Edge Cooldown (mins) must be between 0 and 10080")
+            updates["cooldown_minutes"] = str(cd_mins)
+
+        if "edge_max_lockup_hours" in data:
+            try:
+                edge_hrs = float(str(data["edge_max_lockup_hours"]).strip())
+            except ValueError as exc:
+                raise ValueError("Edge Max Lockup (h) must be a valid number") from exc
+            if edge_hrs < 0.0:
+                raise ValueError("Edge Max Lockup (h) must be >= 0")
+            updates["edge_max_lockup_hours"] = f"{edge_hrs:.2f}"
 
         if "ws_max_fair_age_mins" in data:
             try:
@@ -486,6 +678,15 @@ class AlertManager:
             if hrs < 0.0:
                 raise ValueError("Pair Max Lockup (h) must be >= 0")
             updates["pair_max_lockup_hours"] = f"{hrs:.2f}"
+
+        if "pair_cooldown_minutes" in data:
+            try:
+                pcd_mins = int(str(data["pair_cooldown_minutes"]).strip())
+            except ValueError as exc:
+                raise ValueError("Pair Cooldown (mins) must be an integer") from exc
+            if not (0 <= pcd_mins <= 10080):
+                raise ValueError("Pair Cooldown (mins) must be between 0 and 10080")
+            updates["pair_cooldown_minutes"] = str(pcd_mins)
 
         if "quiet_hours" in data:
             updates["quiet_hours"] = validate_quiet_hours(str(data["quiet_hours"]))
@@ -548,6 +749,8 @@ class AlertManager:
         category: str | None = None,
         priority: str = "default",
         tags: str | None = None,
+        click_url: str | None = None,
+        actions: list[tuple[str, str]] | None = None,
     ) -> None:
         prov = cfg["provider"]
         eff_priority = priority if priority in VALID_PRIORITIES else "default"
@@ -563,10 +766,23 @@ class AlertManager:
         try:
             if prov == "ntfy":
                 ntfy_headers: dict[str, str] = {
-                    "Title": title,
+                    "Title": _ascii_header(title),
                     "Priority": eff_priority,
-                    "Tags": eff_tags,
+                    "Tags": _ascii_header(eff_tags),
                 }
+                if click_url:
+                    clean_click = _ascii_header(click_url)
+                    if clean_click:
+                        ntfy_headers["Click"] = clean_click
+                if actions:
+                    action_specs: list[str] = []
+                    for act_label, act_url in actions[:3]:
+                        clean_lbl = _sanitize_ntfy_action_label(act_label)
+                        clean_url = _ascii_header(act_url)
+                        if clean_lbl and clean_url:
+                            action_specs.append(f"view, {clean_lbl}, {clean_url}")
+                    if action_specs:
+                        ntfy_headers["Actions"] = "; ".join(action_specs)
                 if cfg["token"]:
                     ntfy_headers["Authorization"] = _auth_header_value(cfg["token"])
                 resp = client.post(
@@ -581,6 +797,8 @@ class AlertManager:
                     content = f"⚠️ **{title}**\n{body}"
                 else:
                     content = f"**{title}**\n{body}"
+                if click_url:
+                    content = f"{content}\n[Open in Spread]({click_url})"
                 resp = client.post(
                     cfg["url"],
                     json={"content": content},
@@ -592,6 +810,8 @@ class AlertManager:
                     text = f"⚠️ {title}\n{body}"
                 else:
                     text = f"{title}\n{body}"
+                if click_url:
+                    text = f"{text}\n{click_url}"
                 tg_url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
                 resp = client.post(
                     tg_url,
@@ -604,17 +824,20 @@ class AlertManager:
                 webhook_headers: dict[str, str] = {}
                 if cfg["token"]:
                     webhook_headers["Authorization"] = _auth_header_value(cfg["token"])
+                payload: dict[str, Any] = {
+                    "event": event_type,
+                    "category": eff_category,
+                    "priority": eff_priority,
+                    "title": title,
+                    "body": body,
+                    "metadata": metadata or {},
+                    "sent_at": sent_at,
+                }
+                if click_url:
+                    payload["url"] = click_url
                 resp = client.post(
                     cfg["url"],
-                    json={
-                        "event": event_type,
-                        "category": eff_category,
-                        "priority": eff_priority,
-                        "title": title,
-                        "body": body,
-                        "metadata": metadata or {},
-                        "sent_at": sent_at,
-                    },
+                    json=payload,
                     headers=webhook_headers or None,
                 )
             else:
@@ -638,6 +861,8 @@ class AlertManager:
         cooldown_minutes: int | None = None,
         rearm_delta: float | None = None,
         metadata: dict[str, Any] | None = None,
+        click_url: str | None = None,
+        actions: list[tuple[str, str]] | None = None,
         force: bool = False,
         now: datetime | None = None,
         http_client: httpx.Client | None = None,
@@ -684,6 +909,8 @@ class AlertManager:
                 category=eff_category,
                 priority=eff_priority,
                 tags=tags,
+                click_url=click_url,
+                actions=actions,
             )
         except Exception as exc:
             logger.warning(
@@ -712,6 +939,7 @@ class AlertManager:
         *,
         event_type: str = "edge",
         fair_age_mins: int | None = None,
+        now: datetime | None = None,
         http_client: httpx.Client | None = None,
     ) -> int:
         eff_category = EVENT_TO_CATEGORY.get(event_type, "edges")
@@ -721,7 +949,14 @@ class AlertManager:
             or not self.is_configured()
         ):
             return 0
-        min_edge = self.get_min_edge()
+        prefs = db.get_alert_preferences()
+        min_edge = self.get_min_edge(prefs=prefs)
+        max_lockup = self.get_edge_max_lockup_hours(prefs=prefs)
+        cooldown = self.get_cooldown_minutes(prefs=prefs)
+        dismissed_edges = db.get_dismissed_edge_keys()
+        ref_now = now or datetime.now(UTC)
+        tz_name = get_display_timezone_name()
+
         sent = 0
         for opp in opportunities:
             maker_edge_raw = getattr(opp, "maker_net_edge", None)
@@ -735,14 +970,51 @@ class AlertManager:
                 continue
             ticker = str(getattr(opp, "kalshi_ticker", ""))
             side = str(getattr(opp, "side", "YES")).strip().upper()
+            if (ticker, side) in dismissed_edges:
+                continue
+
+            commence_raw = getattr(opp, "commence_time", None)
+            timing = resolve_event_timing(commence_raw, now=ref_now, tz_name=tz_name)
+            if timing["is_past"]:
+                continue
+            hours_until = timing["hours_until"]
+            if max_lockup > 0.0 and hours_until is not None and hours_until > max_lockup:
+                continue
+
             ask = float(getattr(opp, "kalshi_ask", 0.0))
             fair = float(getattr(opp, "fair_prob", 0.0))
             sport = str(getattr(opp, "sport", ""))
             mtype = str(getattr(opp, "market_type", "ML"))
             team = str(getattr(opp, "team", ""))
             matchup = str(getattr(opp, "matchup", ""))
+            book_source = str(getattr(opp, "book_source", "") or "").strip()
+            vol_raw = getattr(opp, "volume", None)
+            vol_val = float(vol_raw) if vol_raw is not None else 0.0
+
             prefix = "[WS] " if event_type == "ws_edge" else ""
-            title = f"{prefix}[{sport} {mtype}] {edge_val * 100:+.1f}% {side}: {team}"
+            countdown = str(timing["countdown"] or "")
+            if countdown == "Live/Soon":
+                time_tag = " | Live/Soon"
+            elif countdown:
+                time_tag = f" | in {countdown}"
+            else:
+                time_tag = ""
+            title = (
+                f"{prefix}[{sport} {mtype}{time_tag}] {edge_val * 100:+.1f}% {side}: {team}"
+            )
+
+            focus_id = f"card-{_card_dom_id(f'{ticker}-{side}')}"
+            click_url = self.build_app_url(
+                f"/?{urlencode({'tab': 'leads', 'lead_mode': 'directional', 'focus': focus_id})}",
+                prefs=prefs,
+            )
+            actions: list[tuple[str, str]] = []
+            if click_url:
+                actions.append(("Open in Spread", click_url))
+            k_url = _kalshi_market_url(ticker)
+            if k_url:
+                actions.append(("Open on Kalshi", k_url))
+
             meta: dict[str, Any] = {
                 "ticker": ticker,
                 "side": side,
@@ -751,25 +1023,39 @@ class AlertManager:
                 "net_edge": float(getattr(opp, "net_edge", edge_val)),
                 "kalshi_ask": ask,
                 "fair_prob": fair,
+                "commence_time": str(commence_raw or ""),
+                "hours_until": hours_until,
+                "click_url": click_url or "",
             }
+            header_line = (
+                f"{matchup} · {timing['summary']}" if timing["summary"] else matchup
+            )
             if has_maker:
                 maker_price = max(0.01, round(ask - 0.01, 2))
-                body = (
-                    f"{matchup}\n"
+                price_line = (
                     f"BUY {side} {ticker} Maker @ {maker_price * 100:.0f}c "
                     f"(Ask {ask * 100:.0f}c, Fair {fair * 100:.1f}%, Maker Net {edge_val * 100:+.1f}%)"
                 )
                 meta["maker_net_edge"] = edge_val
                 meta["maker_price"] = maker_price
             else:
-                body = (
-                    f"{matchup}\n"
+                price_line = (
                     f"BUY {side} {ticker} @ {ask * 100:.0f}c (Fair {fair * 100:.1f}%, "
                     f"Net {edge_val * 100:+.1f}%)"
                 )
+            ctx_parts: list[str] = []
+            if book_source:
+                ctx_parts.append(f"Source: {book_source}")
+            if vol_val > 0.0:
+                ctx_parts.append(f"Vol {_compact_vol(vol_val)}")
             if fair_age_mins is not None:
-                body = f"{body} · Fair {fair_age_mins}m old"
+                ctx_parts.append(f"Fair {fair_age_mins}m old")
                 meta["fair_age_mins"] = fair_age_mins
+            body_lines = [line for line in (header_line, price_line) if line]
+            if ctx_parts:
+                body_lines.append(" · ".join(ctx_parts))
+            body = "\n".join(body_lines)
+
             res = self.send(
                 event_type,
                 title,
@@ -779,7 +1065,11 @@ class AlertManager:
                 tags="chart_with_upwards_trend",
                 dedup_key=f"edge:{ticker}:{side}",
                 edge=edge_val,
+                cooldown_minutes=cooldown,
                 metadata=meta,
+                click_url=click_url,
+                actions=actions or None,
+                now=ref_now,
                 http_client=http_client,
             )
             if res.get("sent"):
@@ -873,6 +1163,13 @@ class AlertManager:
                 market_type=str(row["market_type"] or "ML"),
                 team=str(row["team"] or ""),
                 matchup=str(row["matchup"] or ""),
+                commence_time=str(row["commence_time"] or "")
+                if "commence_time" in row_keys
+                else "",
+                book_source=str(row["book_source"] or "")
+                if "book_source" in row_keys
+                else "",
+                volume=float(row["volume"] or 0.0) if "volume" in row_keys else 0.0,
                 kalshi_ask=side_ask,
                 fair_prob=fair_prob,
                 net_edge=fair_prob - side_ask - taker_fee,
@@ -882,6 +1179,7 @@ class AlertManager:
                 [opp],
                 event_type="ws_edge",
                 fair_age_mins=age_mins,
+                now=ref_now,
                 http_client=http_client,
             )
         return sent
@@ -890,8 +1188,10 @@ class AlertManager:
         self,
         opportunities: list[Any],
         http_client: httpx.Client | None = None,
+        *,
+        now: datetime | None = None,
     ) -> int:
-        """Alert on strict 0-credit arbs and liquid +EV middles/condors."""
+        """Alert on strict taker arbs and liquid +EV maker arbs/middles/condors."""
         if (
             not self.enabled
             or not self.category_enabled("pairs")
@@ -905,11 +1205,18 @@ class AlertManager:
         max_spd = self.get_pair_max_spread_cents(prefs=prefs)
         max_lockup = self.get_pair_max_lockup_hours(prefs=prefs)
         rearm = self.get_pair_rearm_delta(prefs=prefs)
+        pair_cooldown = self.get_pair_cooldown_minutes(prefs=prefs)
+        dismissed_keys = db.get_dismissed_pair_keys()
+        ref_now = now or datetime.now(UTC)
+        tz_name = get_display_timezone_name()
 
-        sent = 0
+        # Pass 1: Filter & classify candidates (only strict taker arbs bypass filters)
+        taker_candidates: list[dict[str, Any]] = []
+        grouped_candidates: dict[str, list[dict[str, Any]]] = {}
+
         for opp in opportunities:
             pair_key = str(getattr(opp, "pair_key", ""))
-            if not pair_key:
+            if not pair_key or pair_key in dismissed_keys:
                 continue
 
             is_strict_taker = bool(getattr(opp, "is_strict_taker_arb", False))
@@ -921,67 +1228,223 @@ class AlertManager:
             max_spd_val = float(getattr(opp, "max_spread_cents", 0.0))
             lockup_val = float(getattr(opp, "lockup_hours", 0.0))
 
-            if is_strict_taker:
-                priority = "high"
-                tags = "moneybag"
-                edge_metric = taker_floor
-                kind_label = "STRICT TAKER ARB"
-            elif is_strict_maker:
-                priority = "default"
-                tags = "moneybag"
-                edge_metric = maker_floor
-                kind_label = "STRICT MAKER ARB"
-            else:
-                if maker_ev < min_ev:
-                    continue
-                if min_vol_val < min_vol:
-                    continue
-                if max_spd > 0.0 and max_spd_val > max_spd:
-                    continue
-                if max_lockup > 0.0 and lockup_val > max_lockup:
-                    continue
-                priority = "default"
-                tags = "scales"
-                edge_metric = maker_ev
-                kind_label = (
-                    str(getattr(opp, "pair_type", "pair")).replace("_", " ").upper()
-                )
+            timing = resolve_event_timing(
+                getattr(opp, "commence_time", None),
+                fallback_hours=(lockup_val if lockup_val > 0.0 else None),
+                now=ref_now,
+                tz_name=tz_name,
+            )
+            if timing["is_past"]:
+                continue
+            eff_lockup = (
+                float(timing["hours_until"])
+                if timing["hours_until"] is not None
+                else lockup_val
+            )
 
+            if is_strict_taker:
+                edge_metric = taker_floor
+                entry = {
+                    "opp": opp,
+                    "pair_key": pair_key,
+                    "is_strict_taker": True,
+                    "is_strict_maker": is_strict_maker,
+                    "edge_metric": edge_metric,
+                    "priority": "high",
+                    "tags": "moneybag",
+                    "min_vol": min_vol_val,
+                    "max_spd": max_spd_val,
+                    "eff_lockup": eff_lockup,
+                    "timing": timing,
+                    "dedup_key": f"pair:{pair_key}",
+                    "extra_count": 0,
+                }
+                taker_candidates.append(entry)
+                continue
+
+            edge_metric = maker_floor if is_strict_maker else maker_ev
+            if edge_metric < min_ev:
+                continue
+            if min_vol_val < min_vol:
+                continue
+            if max_spd > 0.0 and max_spd_val > max_spd:
+                continue
+            if max_lockup > 0.0 and eff_lockup > max_lockup:
+                continue
+
+            group_key = _pair_game_dedup_key(opp)
+            entry = {
+                "opp": opp,
+                "pair_key": pair_key,
+                "is_strict_taker": False,
+                "is_strict_maker": is_strict_maker,
+                "edge_metric": edge_metric,
+                "priority": "default",
+                "tags": "moneybag" if is_strict_maker else "dart",
+                "min_vol": min_vol_val,
+                "max_spd": max_spd_val,
+                "eff_lockup": eff_lockup,
+                "timing": timing,
+                "dedup_key": group_key,
+                "extra_count": 0,
+            }
+            grouped_candidates.setdefault(group_key, []).append(entry)
+
+        # Pass 2: Consolidate non-taker candidates to best 1 per game
+        selected: list[dict[str, Any]] = list(taker_candidates)
+        for group in grouped_candidates.values():
+            group.sort(
+                key=lambda item: (
+                    -int(item["is_strict_maker"]),
+                    -float(item["edge_metric"]),
+                    -float(item["min_vol"]),
+                    float(item["max_spd"]),
+                    str(item["pair_key"]),
+                )
+            )
+            winner = dict(group[0])
+            winner["extra_count"] = max(0, len(group) - 1)
+            selected.append(winner)
+
+        # Pass 3: Format and deliver
+        sent = 0
+        for item in selected:
+            opp = item["opp"]
+            pair_key = item["pair_key"]
+            is_strict_taker = item["is_strict_taker"]
+            is_strict_maker = item["is_strict_maker"]
+            edge_metric = item["edge_metric"]
+            min_vol_val = item["min_vol"]
+            max_spd_val = item["max_spd"]
+            eff_lockup = item["eff_lockup"]
+            timing = item["timing"]
+            extra_count = item["extra_count"]
+
+            pair_type = str(getattr(opp, "pair_type", "pair"))
             sport = str(getattr(opp, "sport", ""))
             matchup = str(getattr(opp, "matchup", ""))
+            l1_ticker = str(getattr(opp, "leg1_ticker", ""))
             l1_lbl = str(getattr(opp, "leg1_label", ""))
             l1_side = str(getattr(opp, "leg1_side", ""))
             l1_maker = float(getattr(opp, "leg1_maker_price", 0.0))
             l1_ask = float(getattr(opp, "leg1_ask", 0.0))
+            l2_ticker = str(getattr(opp, "leg2_ticker", ""))
             l2_lbl = str(getattr(opp, "leg2_label", ""))
             l2_side = str(getattr(opp, "leg2_side", ""))
             l2_maker = float(getattr(opp, "leg2_maker_price", 0.0))
             l2_ask = float(getattr(opp, "leg2_ask", 0.0))
+            maker_floor = float(getattr(opp, "maker_floor_pnl", 0.0))
+            maker_ev = float(getattr(opp, "maker_middle_ev", 0.0))
+            taker_floor = float(getattr(opp, "taker_floor_pnl", 0.0))
             mid_lbl = str(getattr(opp, "middle_label", ""))
             prior_pct = float(getattr(opp, "middle_prior_prob", 0.0)) * 100.0
+            rr_val = getattr(opp, "rr_ratio", None)
 
-            title = f"[{sport} {kind_label}] {edge_metric * 100:+.1f}%: {matchup}"
-            body = (
-                f"{mid_lbl} (Prior {prior_pct:.1f}%)\n"
-                f"Leg 1: {l1_lbl} {l1_side} @ {l1_maker * 100:.0f}c (Ask {l1_ask * 100:.0f}c)\n"
-                f"Leg 2: {l2_lbl} {l2_side} @ {l2_maker * 100:.0f}c (Ask {l2_ask * 100:.0f}c)\n"
-                f"Maker Floor ${maker_floor:+.2f} | EV ${maker_ev:+.2f} | Vol {min_vol_val:.0f} | Spd {max_spd_val:.0f}c"
+            kind_label = _pair_short_kind(
+                pair_type,
+                is_strict_taker=is_strict_taker,
+                is_strict_maker=is_strict_maker,
             )
+            countdown = str(timing["countdown"] or "")
+            if countdown == "Live/Soon":
+                time_tag = " | Live/Soon"
+            elif countdown:
+                time_tag = f" | in {countdown}"
+            else:
+                time_tag = ""
+
+            title = f"[{sport} {kind_label}{time_tag}] {edge_metric * 100:+.1f}%: {matchup}"
+
+            lines: list[str] = []
+            if timing["summary"]:
+                lines.append(str(timing["summary"]))
+            clean_mid = _clean_pair_middle_label(mid_lbl, prior_pct, pair_type)
+            if clean_mid:
+                lines.append(clean_mid)
+            if is_strict_taker:
+                lines.append(f"Leg 1: {l1_lbl} {l1_side} @ {l1_ask * 100:.0f}c (Ask)")
+                lines.append(f"Leg 2: {l2_lbl} {l2_side} @ {l2_ask * 100:.0f}c (Ask)")
+            else:
+                lines.append(
+                    f"Leg 1: {l1_lbl} {l1_side} Maker @ {l1_maker * 100:.0f}c (Ask {l1_ask * 100:.0f}c)"
+                )
+                lines.append(
+                    f"Leg 2: {l2_lbl} {l2_side} Maker @ {l2_maker * 100:.0f}c (Ask {l2_ask * 100:.0f}c)"
+                )
+
+            vol_str = _compact_vol(min_vol_val)
+            rr_str = ""
+            if rr_val is not None and float(rr_val) > 0:
+                rr_f = float(rr_val)
+                rr_str = f"R:R {rr_f:.1f}:1" if rr_f < 100 else f"R:R {rr_f:.0f}:1"
+
+            if is_strict_taker:
+                metrics = [
+                    f"Taker Floor {_format_signed_dollars(taker_floor)}",
+                    f"Maker {_format_signed_dollars(maker_floor)}",
+                ]
+            elif is_strict_maker:
+                metrics = [
+                    f"Maker Floor {_format_signed_dollars(maker_floor)} (fill risk)",
+                    f"Taker {_format_signed_dollars(taker_floor)}",
+                ]
+            else:
+                metrics = [
+                    f"Floor {_format_signed_dollars(maker_floor)}",
+                    f"EV {_format_signed_dollars(maker_ev)}",
+                ]
+                if rr_str:
+                    metrics.append(rr_str)
+            metrics.extend([f"Vol {vol_str}", f"Spd {max_spd_val:.0f}c"])
+            lines.append(" | ".join(metrics))
+
+            if extra_count > 0:
+                plural = "s" if extra_count > 1 else ""
+                lines.append(
+                    f"+{extra_count} other pair{plural} on this game in Spread"
+                )
+
+            body = "\n".join(lines)
+
+            focus_id = f"pair-card-{_card_dom_id(pair_key)}"
+            click_url = self.build_app_url(
+                f"/?{urlencode({'tab': 'leads', 'lead_mode': 'pairs', 'focus': focus_id})}",
+                prefs=prefs,
+            )
+            actions: list[tuple[str, str]] = []
+            if click_url:
+                actions.append(("Open in Spread", click_url))
+            k1_url = _kalshi_market_url(l1_ticker)
+            k2_url = _kalshi_market_url(l2_ticker)
+            if k1_url and k2_url:
+                if k1_url == k2_url:
+                    actions.append(("Open on Kalshi", k1_url))
+                else:
+                    actions.append(("Kalshi Leg 1", k1_url))
+                    actions.append(("Kalshi Leg 2", k2_url))
+            elif k1_url:
+                actions.append(("Open on Kalshi", k1_url))
+            elif k2_url:
+                actions.append(("Open on Kalshi", k2_url))
+
             res = self.send(
                 "pair",
                 title,
                 body,
                 category="pairs",
-                priority=priority,
-                tags=tags,
-                dedup_key=f"pair:{pair_key}",
+                priority=item["priority"],
+                tags=item["tags"],
+                dedup_key=item["dedup_key"],
                 edge=edge_metric,
+                cooldown_minutes=pair_cooldown,
                 rearm_delta=rearm,
                 metadata={
                     "pair_key": pair_key,
-                    "pair_type": str(getattr(opp, "pair_type", "")),
+                    "pair_type": pair_type,
                     "sport": sport,
                     "matchup": matchup,
+                    "commence_time": str(getattr(opp, "commence_time", "") or ""),
+                    "hours_until": eff_lockup,
                     "is_strict_taker_arb": is_strict_taker,
                     "is_strict_maker_arb": is_strict_maker,
                     "maker_floor_pnl": maker_floor,
@@ -989,8 +1452,13 @@ class AlertManager:
                     "taker_floor_pnl": taker_floor,
                     "min_volume": min_vol_val,
                     "max_spread_cents": max_spd_val,
-                    "lockup_hours": lockup_val,
+                    "lockup_hours": float(getattr(opp, "lockup_hours", 0.0)),
+                    "consolidated_count": 1 + extra_count,
+                    "click_url": click_url or "",
                 },
+                click_url=click_url,
+                actions=actions or None,
+                now=ref_now,
                 http_client=http_client,
             )
             if res.get("sent"):
@@ -1011,6 +1479,13 @@ class AlertManager:
             return False
         title = f"[{mode.upper()}] Order Filled: {side.upper()} {ticker}"
         body = f"Filled {contracts}x {side.upper()} on {ticker} @ ${price} ({order_id})"
+        click_url = self.build_app_url("/?tab=positions")
+        actions: list[tuple[str, str]] = []
+        if click_url:
+            actions.append(("Open Positions", click_url))
+        k_url = _kalshi_market_url(ticker)
+        if k_url:
+            actions.append(("Open on Kalshi", k_url))
         res = self.send(
             "fill",
             title,
@@ -1028,6 +1503,8 @@ class AlertManager:
                 "price": price,
                 "contracts": contracts,
             },
+            click_url=click_url,
+            actions=actions or None,
             http_client=http_client,
         )
         return bool(res.get("sent"))
@@ -1047,6 +1524,8 @@ class AlertManager:
         norm_status = str(status or "canceled").strip().lower()
         title = f"[{mode.upper()}] Order {norm_status.title()}: {action.upper()} {side.upper()} {ticker}"
         body = f"Resting {action.upper()} {side.upper()} on {ticker} became {norm_status} ({order_id})"
+        click_url = self.build_app_url("/?tab=orders")
+        actions = [("Open Orders", click_url)] if click_url else None
         res = self.send(
             "order_cancel",
             title,
@@ -1064,6 +1543,8 @@ class AlertManager:
                 "action": action.lower(),
                 "status": norm_status,
             },
+            click_url=click_url,
+            actions=actions,
             http_client=http_client,
         )
         return bool(res.get("sent"))
@@ -1082,6 +1563,8 @@ class AlertManager:
             return False
         title = f"[{mode.upper()}] Settled ({result.upper()}): {ticker}"
         body = f"{side.upper()} on {ticker} settled {result.upper()} | P&L: ${pnl} ({order_id})"
+        click_url = self.build_app_url("/?tab=history")
+        actions = [("Open History", click_url)] if click_url else None
         res = self.send(
             "settlement",
             title,
@@ -1099,6 +1582,8 @@ class AlertManager:
                 "result": result,
                 "pnl": pnl,
             },
+            click_url=click_url,
+            actions=actions,
             http_client=http_client,
         )
         return bool(res.get("sent"))
@@ -1117,6 +1602,8 @@ class AlertManager:
         ):
             return 0
         day = datetime.now(UTC).strftime("%Y-%m-%d")
+        click_url = self.build_app_url("/")
+        actions = [("Open Spread", click_url)] if click_url else None
         sent = 0
 
         daily_cap = int(status.get("daily_cap") or 0)
@@ -1135,6 +1622,8 @@ class AlertManager:
                         dedup_key=f"quota:daily:{day}:{threshold}",
                         cooldown_minutes=0,
                         metadata={"scope": "daily", "threshold": threshold, **status},
+                        click_url=click_url,
+                        actions=actions,
                         http_client=http_client,
                     )
                     if res.get("sent"):
@@ -1159,6 +1648,8 @@ class AlertManager:
                         dedup_key=f"quota:monthly:{month_key}:{threshold}",
                         cooldown_minutes=0,
                         metadata={"scope": "monthly", "threshold": threshold, **status},
+                        click_url=click_url,
+                        actions=actions,
                         http_client=http_client,
                     )
                     if res.get("sent"):
@@ -1180,6 +1671,13 @@ class AlertManager:
         http_client: httpx.Client | None = None,
     ) -> bool:
         tags = "rotating_light" if priority == "urgent" else "warning"
+        target_path = (
+            "/?tab=orders"
+            if str(subtype or "").startswith(("mm_", "auto_scalp"))
+            else "/"
+        )
+        click_url = self.build_app_url(target_path)
+        actions = [("Open Spread", click_url)] if click_url else None
         res = self.send(
             "safety",
             title,
@@ -1190,6 +1688,8 @@ class AlertManager:
             dedup_key=dedup_key,
             cooldown_minutes=cooldown_minutes,
             metadata={"subtype": subtype, **(metadata or {})},
+            click_url=click_url,
+            actions=actions,
             http_client=http_client,
         )
         return bool(res.get("sent"))
@@ -1212,6 +1712,8 @@ class AlertManager:
             if subtype == "ws_recovery"
             else ("rocket" if subtype == "startup" else "warning")
         )
+        click_url = self.build_app_url("/")
+        actions = [("Open Spread", click_url)] if click_url else None
         res = self.send(
             "system",
             title,
@@ -1222,6 +1724,8 @@ class AlertManager:
             dedup_key=dedup_key,
             cooldown_minutes=cooldown_minutes,
             metadata={"subtype": subtype, **(metadata or {})},
+            click_url=click_url,
+            actions=actions,
             http_client=http_client,
         )
         return bool(res.get("sent"))
@@ -1282,6 +1786,8 @@ class AlertManager:
         http_client: httpx.Client | None = None,
     ) -> bool:
         tags = "rotating_light" if priority == "urgent" else "shield"
+        click_url = self.build_app_url("/")
+        actions = [("Open Spread", click_url)] if click_url else None
         res = self.send(
             "security",
             title,
@@ -1292,17 +1798,23 @@ class AlertManager:
             dedup_key=dedup_key,
             cooldown_minutes=cooldown_minutes,
             metadata={"subtype": subtype, **(metadata or {})},
+            click_url=click_url,
+            actions=actions,
             http_client=http_client,
         )
         return bool(res.get("sent"))
 
     def send_test_alert(self, http_client: httpx.Client | None = None) -> dict[str, Any]:
+        click_url = self.build_app_url("/")
+        actions = [("Open Spread", click_url)] if click_url else None
         return self.send(
             "test",
             "Spread Test Alert",
             "Test notification from Spread alert pipeline.",
             priority="default",
             tags="bell",
+            click_url=click_url,
+            actions=actions,
             force=True,
             http_client=http_client,
         )

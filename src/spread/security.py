@@ -11,7 +11,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from fastapi import Request
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
@@ -254,9 +254,35 @@ def create_csrf_token(settings: AuthSettings, csrf_value: str | None = None) -> 
     return val, signed
 
 
+def sanitize_next_path(raw: str | None) -> str:
+    """Validate an internal relative redirect path, blocking open redirects and control chars."""
+    text = (raw or "").strip()
+    if (
+        not text
+        or len(text) > 512
+        or any(ch in text for ch in ("\r", "\n", "\x00", "\\"))
+        or not text.startswith("/")
+        or text.startswith("//")
+    ):
+        return ""
+    parsed = urlparse(text)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
+        return ""
+    if parsed.path in ("/login", "/logout"):
+        return ""
+    return text
+
+
 def _unauthorized_response(request: Request) -> Response:
     if request.headers.get("HX-Request") == "true":
         return Response(status_code=401, headers={"HX-Redirect": "/login"})
+    if request.method.upper() == "GET":
+        raw_target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        safe_next = sanitize_next_path(raw_target)
+        if safe_next and safe_next != "/":
+            return RedirectResponse(
+                f"/login?{urlencode({'next': safe_next})}", status_code=303
+            )
     return RedirectResponse("/login", status_code=303)
 
 

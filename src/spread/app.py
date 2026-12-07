@@ -34,6 +34,7 @@ from spread.security import (
     get_client_ip,
     get_effective_client_ip,
     login_rate_limiter,
+    sanitize_next_path,
     verify_password,
     verify_payload,
 )
@@ -945,20 +946,22 @@ def healthz():
 
 
 @app.get("/login", response_class=HTMLResponse)
-def login_page(request: Request):
+def login_page(request: Request, next: str = Query("")):
+    safe_next = sanitize_next_path(next)
     settings = get_auth_settings()
     if settings.mode != "password":
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(safe_next or "/", status_code=303)
     session_data = verify_payload(
         request.cookies.get(SESSION_COOKIE_NAME, ""), settings.secret_key
     )
     if session_data and session_data.get("sub") == "owner":
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(safe_next or "/", status_code=303)
     return templates.TemplateResponse(
         request,
         "login.html",
         {
             "csrf_token": getattr(request.state, "csrf_token", ""),
+            "next_url": safe_next,
             "error": None,
         },
     )
@@ -969,10 +972,12 @@ def login_submit(
     request: Request,
     password: str = Form(""),
     csrf_token: str = Form(""),
+    next: str = Form(""),
 ):
+    safe_next = sanitize_next_path(next)
     settings = get_auth_settings()
     if settings.mode != "password":
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(safe_next or "/", status_code=303)
 
     expected_csrf = getattr(request.state, "csrf_token", "")
     has_valid_cookie = getattr(request.state, "has_valid_csrf_cookie", False)
@@ -988,6 +993,7 @@ def login_submit(
             "login.html",
             {
                 "csrf_token": expected_csrf,
+                "next_url": safe_next,
                 "error": "Invalid security token. Please refresh and try again.",
             },
             status_code=403,
@@ -1013,6 +1019,7 @@ def login_submit(
             "login.html",
             {
                 "csrf_token": expected_csrf,
+                "next_url": safe_next,
                 "error": "Too many failed login attempts. Try again later.",
             },
             status_code=429,
@@ -1039,6 +1046,7 @@ def login_submit(
             "login.html",
             {
                 "csrf_token": expected_csrf,
+                "next_url": safe_next,
                 "error": "Invalid password.",
             },
             status_code=401,
@@ -1059,7 +1067,7 @@ def login_submit(
     except Exception:
         pass
     session_token = create_session_token(settings)
-    resp = RedirectResponse("/", status_code=303)
+    resp = RedirectResponse(safe_next or "/", status_code=303)
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session_token,
@@ -1095,6 +1103,8 @@ def dashboard(
     pair_max_hours: str = Query(""),
     pair_sport: str = Query(""),
     pair_sort: str = Query("ev"),
+    pair_min_volume: str = Query(""),
+    pair_max_spread: str = Query(""),
 ):
     active_tab = tab if tab in VALID_TABS else "leads"
     ctx = _tab_context(
@@ -1107,6 +1117,8 @@ def dashboard(
         pair_max_hours=pair_max_hours,
         pair_sport=pair_sport,
         pair_sort=pair_sort,
+        pair_min_volume=pair_min_volume,
+        pair_max_spread=pair_max_spread,
     )
     ctx.update(
         {
@@ -2066,12 +2078,16 @@ def _alerts_config_context(
             if ck in submitted:
                 cat["enabled"] = bool(submitted[ck])
         for fld in (
+            "public_url",
             "min_edge_pct",
+            "cooldown_minutes",
+            "edge_max_lockup_hours",
             "ws_max_fair_age_mins",
             "pair_min_ev_pct",
             "pair_min_volume",
             "pair_max_spread_cents",
             "pair_max_lockup_hours",
+            "pair_cooldown_minutes",
             "quiet_hours",
         ):
             if fld in submitted and submitted[fld] is not None:
@@ -2106,12 +2122,16 @@ async def save_alerts_config(request: Request):
         ckey = f"cat_{cat['key']}"
         payload[ckey] = ckey in form
     for fld in (
+        "public_url",
         "min_edge_pct",
+        "cooldown_minutes",
+        "edge_max_lockup_hours",
         "ws_max_fair_age_mins",
         "pair_min_ev_pct",
         "pair_min_volume",
         "pair_max_spread_cents",
         "pair_max_lockup_hours",
+        "pair_cooldown_minutes",
         "quiet_hours",
     ):
         if fld in form:
