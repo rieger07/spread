@@ -47,7 +47,8 @@ Single-owner Kalshi vs. sportsbook edge scanner, live orderbook streamer, paper 
 - **Kalshi-First Pre-Filter:** Sports without open Kalshi markets skip Odds API requests automatically (costing `0` credits).
 - **Bookmaker Filtering & Credit Caps:** Sends targeted `bookmakers=` parameter (`ODDS_BOOKMAKERS`), enforces `ODDS_DAILY_MAX_CREDITS` (default `16`) and `ODDS_MONTHLY_BUDGET` (default `500`), and records actual `x-requests-last` / `x-requests-remaining` usage in SQLite (`odds_credit_usage`).
 - **Selective UI Controls:** Filter scans by specific sport (`NBA`, `NFL`, `NCAAB`, `NHL`), market type (`ML`, `SPREAD`, `TOTAL`), and minimum net edge, with real-time estimated credit cost preview.
-- **Trigger Watcher (Default OFF):** `SPREAD_WATCHER_ENABLED=false` ensures zero background Odds API calls unless explicitly enabled via config or dashboard toggle.
+- **Weekly Schedule Tab (`0` Credits):** 5th top-level **Schedule** tab combining 7-day ESPN slates and open Kalshi market availability (`ML`/`SPREAD`/`TOTAL`), tipoff-wave scan windows, and one-click Scan Now bar loading (`SPREAD_SCHEDULE_ENABLED=true`).
+- **Trigger Watcher & Pre-Tip Window Gate:** `SPREAD_WATCHER_ENABLED=false` ensures zero background Odds API calls unless explicitly enabled via config or dashboard toggle. When enabled, the fail-closed **Pre-Tip Window Gate** (`SPREAD_WATCHER_WINDOW_GATE_ENABLED=true`, default `15m`–`4h` before tipoff, tunable in App Settings) blocks out-of-window scans.
 
 ## Kalshi API Hosts
 
@@ -76,6 +77,11 @@ SPREAD_ALERT_REARM_DELTA=0.02
 SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS=48
 # Optional quiet hours (display timezone, HH:MM-HH:MM) — suppresses low/default, bypassed by high/urgent
 SPREAD_ALERT_QUIET_HOURS=
+# Daily Slate summary & pre-tipoff scan window reminders (0 Odds API credits)
+SPREAD_ALERT_SCHEDULE_ENABLED=true
+SPREAD_ALERT_DAILY_SUMMARY_TIME=09:00
+SPREAD_ALERT_TIPOFF_LEAD_MINS=90
+SPREAD_ALERT_TIPOFF_KALSHI_ONLY=true
 # Optional background 0-credit Kalshi Pair Watcher (only strict taker arbs bypass filters)
 SPREAD_PAIR_WATCHER_ENABLED=false
 SPREAD_ALERT_PAIR_MIN_EV=0.03
@@ -87,7 +93,7 @@ SPREAD_ALERT_PAIR_COOLDOWN_MINUTES=360
 
 - **Clickable Deep Links (`SPREAD_PUBLIC_URL` or Config Modal):** When set, notifications include an ntfy `Click` target and `Actions` buttons (`Open in Spread` + Kalshi market link(s), also appended to Discord/Telegram/Webhook alerts). Tapping an alert preserves the target tab/card across `/login` and highlights the focused card in Spread.
 - **Priority Tiers (`urgent`, `high`, `default`, `low`):** Mapped across `ntfy` (`Priority` + contextual `Tags`), Discord, Telegram, and JSON webhooks. High/urgent alerts bypass optional quiet hours.
-- **Trading & Execution:** Watcher directional edges and live WebSocket edge spikes include start countdowns and display-timezone kickoff times, filter by `SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS`, and skip dismissed/past-start markets. 0-credit Pair Watcher alerts emit only strict taker arbs and liquid/timely maker arbs/middles/condors, consolidated to the highest-EV pair per game with per-game cooldown (`SPREAD_ALERT_PAIR_COOLDOWN_MINUTES`) and dismissed-pair suppression. Paper/prod fills, external cancels, settlements, and 80%/100% Odds API quota warnings are also delivered.
+- **Trading & Execution:** Watcher directional edges and live WebSocket edge spikes include start countdowns and display-timezone kickoff times, filter by `SPREAD_ALERT_EDGE_MAX_LOCKUP_HOURS`, and skip dismissed/past-start markets. Daily Slate summaries and Pre-Tipoff wave reminders link directly to `/?tab=schedule` with `alert_log` deduplication. 0-credit Pair Watcher alerts emit only strict taker arbs and liquid/timely maker arbs/middles/condors, consolidated to the highest-EV pair per game with per-game cooldown (`SPREAD_ALERT_PAIR_COOLDOWN_MINUTES`) and dismissed-pair suppression. Paper/prod fills, external cancels, settlements, and 80%/100% Odds API quota warnings are also delivered.
 - **Safety, System Health & Security:** Market Maker daily-loss halts (`urgent`), WS-disconnect quote cancels, prod gate blocks, auto-scalp/MM order placement failures, prolonged Kalshi WS outages + recovery (`SPREAD_ALERT_WS_OUTAGE_SECONDS`), repeated background loop failures (`SPREAD_ALERT_LOOP_ERROR_THRESHOLD`), startup notices, login lockouts/failures (`SPREAD_ALERT_LOGIN_FAILURE_THRESHOLD`), and unrecognized IP logins.
 - **Dashboard Config Modal (`GET/POST /alerts/config`):** Persists Spread App URL, per-category toggles, edge/pair cooldown & lockup thresholds, quiet hours, and the 0-credit Pair Watcher toggle in SQLite (`alert_preferences`) across restarts.
 

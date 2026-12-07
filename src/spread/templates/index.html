@@ -56,6 +56,9 @@
                                 {{ 'checked' if sport_key in selected_sports else '' }}
                                 class="accent-indigo-500 rounded" />
                             <span>{{ label }}</span>
+                            {% with oob=false %}
+                            {% include "partials/scan_sport_hints.html" %}
+                            {% endwith %}
                         </label>
                         {% endfor %}
                     </div>
@@ -95,12 +98,17 @@
         <!-- KPI / Bankroll Bar -->
         {% include "partials/kpi_bar.html" %}
 
-        <!-- 4-View Switcher under KPI -->
-        <nav id="view-tabs" class="grid grid-cols-4 gap-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-1 mb-5">
+        <!-- 5-View Switcher under KPI -->
+        <nav id="view-tabs" class="grid grid-cols-5 gap-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-1 mb-5">
             <button type="button" hx-get="/views/leads" hx-target="#view-content" onclick="setActiveTab('leads')"
                 id="tab-btn-leads"
                 class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'leads' else 'text-zinc-400 hover:text-zinc-200' }}">
                 Leads
+            </button>
+            <button type="button" hx-get="/views/schedule" hx-target="#view-content"
+                onclick="setActiveTab('schedule')" id="tab-btn-schedule"
+                class="py-2 rounded-lg text-xs font-mono font-semibold transition {{ 'bg-indigo-600 text-white' if active_tab == 'schedule' else 'text-zinc-400 hover:text-zinc-200' }}">
+                Schedule
             </button>
             <button type="button" hx-get="/views/positions" hx-target="#view-content"
                 onclick="setActiveTab('positions')" id="tab-btn-positions"
@@ -667,7 +675,7 @@
         }
 
         function setActiveTab(name) {
-            for (const t of ["leads", "positions", "orders", "history"]) {
+            for (const t of ["leads", "schedule", "positions", "orders", "history"]) {
                 const el = document.getElementById("tab-btn-" + t);
                 if (!el) continue;
                 if (t === name) {
@@ -679,6 +687,77 @@
             const url = new URL(window.location);
             url.searchParams.set("tab", name);
             window.history.replaceState({}, "", url);
+        }
+
+        function applyScanSelection(sportKeys, marketTypes) {
+            const form = document.getElementById("scan-form");
+            if (!form) return;
+            const targetSports = new Set(Array.isArray(sportKeys) ? sportKeys : []);
+            const targetMarkets = new Set(Array.isArray(marketTypes) ? marketTypes : []);
+
+            form.querySelectorAll('input[name="sports"]').forEach((cb) => {
+                cb.checked = targetSports.size > 0 ? targetSports.has(cb.value) : false;
+            });
+            if (targetMarkets.size > 0) {
+                form.querySelectorAll('input[name="markets"]').forEach((cb) => {
+                    cb.checked = targetMarkets.has(cb.value);
+                });
+            }
+            updateScanEstimate();
+            if (typeof form.scrollIntoView === "function") {
+                form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+            flashElement(form, "neutral", true);
+        }
+
+        function applyScanFromButton(btn) {
+            if (!btn) return;
+            let sports = [];
+            let markets = [];
+            try {
+                if (btn.dataset.scanSports) sports = JSON.parse(btn.dataset.scanSports);
+                if (btn.dataset.scanMarkets) markets = JSON.parse(btn.dataset.scanMarkets);
+            } catch (_err) {
+                return;
+            }
+            applyScanSelection(sports, markets);
+        }
+
+        function refreshScheduleView(overrides = {}) {
+            const sportEl = document.getElementById("sched-sport-select");
+            const kalshiEl = document.getElementById("sched-kalshi-only-checkbox");
+            const dayInput = document.getElementById("sched-day-input");
+            if (dayInput && Object.prototype.hasOwnProperty.call(overrides, "sched_day")) {
+                dayInput.value = overrides.sched_day || "";
+            }
+            const params = {
+                sched_sport: Object.prototype.hasOwnProperty.call(overrides, "sched_sport")
+                    ? (overrides.sched_sport || "")
+                    : ((sportEl && sportEl.value) || ""),
+                sched_kalshi_only: Object.prototype.hasOwnProperty.call(overrides, "sched_kalshi_only")
+                    ? (overrides.sched_kalshi_only ? "true" : "")
+                    : (kalshiEl && kalshiEl.checked ? "true" : ""),
+                sched_day: Object.prototype.hasOwnProperty.call(overrides, "sched_day")
+                    ? (overrides.sched_day || "")
+                    : ((dayInput && dayInput.value) || ""),
+            };
+            const url = new URL(window.location);
+            url.searchParams.set("tab", "schedule");
+            if (params.sched_sport) url.searchParams.set("sched_sport", params.sched_sport);
+            else url.searchParams.delete("sched_sport");
+            if (params.sched_kalshi_only) url.searchParams.set("sched_kalshi_only", params.sched_kalshi_only);
+            else url.searchParams.delete("sched_kalshi_only");
+            if (params.sched_day) url.searchParams.set("sched_day", params.sched_day);
+            else url.searchParams.delete("sched_day");
+            window.history.replaceState({}, "", url);
+
+            const target = document.getElementById("schedule-panel");
+            if (!target || typeof htmx === "undefined") return;
+            const qs = new URLSearchParams(params).toString();
+            htmx.ajax("GET", `/schedule?${qs}`, {
+                target: "#schedule-panel",
+                swap: "innerHTML",
+            });
         }
 
         function getCurrentSort() {

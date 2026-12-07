@@ -1,0 +1,7 @@
+{% set hint = sport_scan_hints.get(sport_key, {}) if sport_scan_hints is defined and sport_scan_hints else {} %}
+{% set hint_badge = hint.get('badge', '') %}
+{% set hint_in_cd = hint.get('in_cooldown', false) %}
+{% set hint_has_kalshi = hint.get('has_kalshi_today', false) %}
+<span id="scan-hint-{{ sport_key }}" {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    title="{{ hint.get('tooltip', '') }}"
+    class="text-[10px] font-mono {{ 'px-1 rounded bg-amber-950 text-amber-300' if hint_in_cd and hint_badge else ('px-1 rounded bg-emerald-950 text-emerald-300' if hint_has_kalshi and hint_badge else ('px-1 rounded bg-zinc-900 text-zinc-400' if hint_badge else 'text-zinc-500')) }}">{{ hint_badge }}</span>

@@ -1,4 +1,10 @@
-{% if active_tab == "positions" %}
+{% if active_tab == "schedule" %}
+<section>
+    <div id="schedule-panel">
+        {% include "partials/schedule.html" %}
+    </div>
+</section>
+{% elif active_tab == "positions" %}
 <section>
     <div class="flex items-center justify-between mb-3">
         <h2 class="text-xs font-mono uppercase tracking-wider text-zinc-400">Active Positions</h2>

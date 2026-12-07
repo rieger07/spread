@@ -157,3 +157,12 @@
 </div>
 {% endfor %}
 {% endif %}
+
+{% if oob_scan_hints is defined and oob_scan_hints %}
+{% set sport_scan_hints = oob_scan_hints %}
+{% for sport_key, hint in oob_scan_hints.items() %}
+{% with oob=true %}
+{% include "partials/scan_sport_hints.html" %}
+{% endwith %}
+{% endfor %}
+{% endif %}

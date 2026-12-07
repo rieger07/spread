@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import spread.kalshi as kalshi_mod
-from spread import analytics, db, options, pairs, paper, scores, time_utils
+from spread import analytics, db, options, pairs, paper, schedule, scores, time_utils
 from spread.alerts import ALERT_CATEGORIES, alert_manager
 from spread.config import configure_logging, settings
 from spread.kalshi import (
@@ -24,6 +24,7 @@ from spread.kalshi import (
 from spread.paper import paper_sim_controller
 from spread.quota import quota_manager
 from spread.scanner import kalshi_taker_fee, scan_edges_with_report
+from spread.schedule import schedule_manager
 from spread.scores import live_score_manager
 from spread.security import (
     CSRF_COOKIE_NAME,
@@ -47,7 +48,11 @@ from spread.strategy import (
     kalshi_fee_per_contract,
 )
 from spread.stream import stream_controller
-from spread.watcher import pair_watcher_controller, watcher_controller
+from spread.watcher import (
+    pair_watcher_controller,
+    schedule_alert_controller,
+    watcher_controller,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +68,7 @@ async def lifespan(_: FastAPI):
     stream_controller.start()
     watcher_controller.start()
     pair_watcher_controller.start()
+    schedule_alert_controller.start()
     paper_sim_controller.start()
     disable_stream = os.getenv(
         "SPREAD_DISABLE_STREAM",
@@ -80,6 +86,7 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         await paper_sim_controller.stop()
+        await schedule_alert_controller.stop()
         await pair_watcher_controller.stop()
         await watcher_controller.stop()
         await stream_controller.stop()
@@ -99,7 +106,7 @@ ALL_SPORTS = [
 ]
 DEFAULT_SPORTS = [s[0] for s in ALL_SPORTS]
 ALL_MARKETS = ["ML", "SPREAD", "TOTAL"]
-VALID_TABS = {"leads", "positions", "orders", "history"}
+VALID_TABS = {"leads", "schedule", "positions", "orders", "history"}
 VALID_SORTS = {"date_edge", "edge", "date"}
 VALID_EDGE_VIEWS = {"open", "dismissed"}
 VALID_LEAD_MODES = {"directional", "pairs"}
@@ -730,6 +737,188 @@ def _pairs_context(
     }
 
 
+def _sport_scan_hints_context() -> dict[str, dict[str, Any]]:
+    return schedule_manager.get_cached_sport_hints()
+
+
+def _schedule_context(
+    *,
+    sched_sport: str = "",
+    sched_kalshi_only: str = "",
+    sched_day: str = "",
+    force_refresh: bool = False,
+    force_enabled: bool = False,
+) -> dict[str, Any]:
+    active_sport = _normalize_pair_sport(sched_sport)
+    kalshi_only = str(sched_kalshi_only or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    lead_mins = max(30, alert_manager.get_tipoff_lead_mins() or 90)
+    raw_sched = schedule_manager.get_weekly_schedule(
+        days=7,
+        lead_minutes=lead_mins,
+        force_refresh=force_refresh,
+        force_enabled=force_enabled,
+    )
+    valid_dates = {d["date_iso"] for d in raw_sched["days"]}
+    active_day = sched_day.strip() if sched_day and sched_day.strip() in valid_dates else ""
+
+    filtered_days: list[dict[str, Any]] = []
+    for day in raw_sched["days"]:
+        if active_day and day["date_iso"] != active_day:
+            continue
+
+        if not active_sport and not kalshi_only:
+            filtered_days.append(day)
+            continue
+
+        filtered_waves: list[dict[str, Any]] = []
+        filtered_games: list[dict[str, Any]] = []
+        for wave in day.get("waves", []):
+            w_games = [
+                g
+                for g in wave.get("games", [])
+                if (not active_sport or g.get("sport") == active_sport)
+                and (not kalshi_only or g.get("kalshi_listed"))
+            ]
+            if not w_games:
+                continue
+            filtered_games.extend(w_games)
+            raw_counts: dict[str, int] = {}
+            raw_kalshi_counts: dict[str, int] = {}
+            w_mtypes: set[str] = set()
+            for g in w_games:
+                sp = str(g.get("sport") or "")
+                if sp:
+                    raw_counts[sp] = raw_counts.get(sp, 0) + 1
+                    if g.get("kalshi_listed"):
+                        raw_kalshi_counts[sp] = raw_kalshi_counts.get(sp, 0) + 1
+                for mt in g.get("kalshi_markets") or []:
+                    w_mtypes.add(str(mt))
+            w_sports = [s for s in wave.get("sports", []) if s in raw_counts]
+            w_sport_keys = [
+                schedule.SPORT_LABEL_TO_KEY[s]
+                for s in w_sports
+                if s in schedule.SPORT_LABEL_TO_KEY
+            ]
+            w_kalshi_keys = [
+                schedule.SPORT_LABEL_TO_KEY[s]
+                for s in w_sports
+                if s in schedule.SPORT_LABEL_TO_KEY and raw_kalshi_counts.get(s, 0) > 0
+            ]
+            target_keys = w_kalshi_keys or w_sport_keys
+            readiness_map = {
+                r["sport_key"]: r["open_market_types"]
+                for r in raw_sched.get("sport_readiness", [])
+            }
+            w_credits = sum(
+                max(1, len(readiness_map.get(sk, []))) for sk in target_keys
+            )
+            filtered_waves.append(
+                {
+                    **wave,
+                    "sports": w_sports,
+                    "sport_keys": w_sport_keys,
+                    "kalshi_sport_keys": w_kalshi_keys,
+                    "sport_counts": {s: raw_counts[s] for s in w_sports},
+                    "kalshi_sport_counts": {
+                        s: raw_kalshi_counts[s]
+                        for s in w_sports
+                        if raw_kalshi_counts.get(s, 0) > 0
+                    },
+                    "game_count": len(w_games),
+                    "kalshi_listed_count": sum(
+                        1 for g in w_games if g.get("kalshi_listed")
+                    ),
+                    "est_credits": w_credits,
+                    "recommended_market_types": [
+                        mt for mt in ALL_MARKETS if mt in w_mtypes
+                    ]
+                    or list(ALL_MARKETS),
+                    "games": w_games,
+                }
+            )
+
+        if not filtered_games and not active_day:
+            continue
+
+        day_counts: dict[str, int] = {}
+        day_k_counts: dict[str, int] = {}
+        for g in filtered_games:
+            sp = str(g.get("sport") or "")
+            if sp:
+                day_counts[sp] = day_counts.get(sp, 0) + 1
+                if g.get("kalshi_listed"):
+                    day_k_counts[sp] = day_k_counts.get(sp, 0) + 1
+        d_sports = [s for s in day.get("sport_counts", {}) if s in day_counts]
+        d_sport_keys = [
+            schedule.SPORT_LABEL_TO_KEY[s]
+            for s in d_sports
+            if s in schedule.SPORT_LABEL_TO_KEY
+        ]
+        d_kalshi_keys = [
+            schedule.SPORT_LABEL_TO_KEY[s]
+            for s in d_sports
+            if s in schedule.SPORT_LABEL_TO_KEY and day_k_counts.get(s, 0) > 0
+        ]
+        readiness_map = {
+            r["sport_key"]: r["open_market_types"]
+            for r in raw_sched.get("sport_readiness", [])
+        }
+        d_credits = sum(
+            max(1, len(readiness_map.get(sk, [])))
+            for sk in (d_kalshi_keys or d_sport_keys)
+        )
+        filtered_days.append(
+            {
+                **day,
+                "total_games": len(filtered_games),
+                "kalshi_listed_games": sum(
+                    1 for g in filtered_games if g.get("kalshi_listed")
+                ),
+                "sport_counts": {s: day_counts[s] for s in d_sports},
+                "kalshi_sport_counts": {
+                    s: day_k_counts[s] for s in d_sports if day_k_counts.get(s, 0) > 0
+                },
+                "active_sport_keys": d_sport_keys,
+                "kalshi_sport_keys": d_kalshi_keys,
+                "est_credits": d_credits,
+                "waves": filtered_waves,
+                "games": filtered_games,
+            }
+        )
+
+    alert_prefs = db.get_alert_preferences()
+    return {
+        "schedule": raw_sched,
+        "filtered_days": filtered_days,
+        "sched_sport": active_sport,
+        "sched_kalshi_only": kalshi_only,
+        "sched_day": active_day,
+        "sched_filters_active": bool(active_sport or kalshi_only or active_day),
+        "sched_sport_options": [label for _, label in ALL_SPORTS],
+        "watcher_gate": watcher_controller.get_window_gate_config(),
+        "watcher_enabled": watcher_controller.enabled,
+        "schedule_alert_prefs": {
+            "alerts_enabled": alert_manager.enabled,
+            "category_enabled": alert_manager.category_enabled(
+                "schedule", prefs=alert_prefs
+            ),
+            "daily_summary_time": alert_manager.get_daily_summary_time(
+                prefs=alert_prefs
+            ),
+            "tipoff_lead_mins": alert_manager.get_tipoff_lead_mins(prefs=alert_prefs),
+            "tipoff_kalshi_only": alert_manager.get_tipoff_kalshi_only(
+                prefs=alert_prefs
+            ),
+        },
+        "oob_scan_hints": _sport_scan_hints_context(),
+    }
+
+
 def _format_local_ts(raw: str | None, tz_name: str | None = None) -> str:
     return time_utils.format_display_short_ts(raw, tz_name=tz_name)
 
@@ -858,6 +1047,9 @@ def _tab_context(
     pair_sort: str = "ev",
     pair_min_volume: str = "",
     pair_max_spread: str = "",
+    sched_sport: str = "",
+    sched_kalshi_only: str = "",
+    sched_day: str = "",
 ) -> dict[str, Any]:
     active_tab = tab if tab in VALID_TABS else "leads"
     active_sort = sort_by if sort_by in VALID_SORTS else "date_edge"
@@ -921,6 +1113,14 @@ def _tab_context(
             ctx["edges"] = _format_edges(
                 db.get_open_edges(status=active_edge_view), sort_by=active_sort
             )
+    elif active_tab == "schedule":
+        ctx.update(
+            _schedule_context(
+                sched_sport=sched_sport,
+                sched_kalshi_only=sched_kalshi_only,
+                sched_day=sched_day,
+            )
+        )
     elif active_tab == "positions":
         ctx.update(_positions_context())
     elif active_tab == "orders":
@@ -1105,6 +1305,9 @@ def dashboard(
     pair_sort: str = Query("ev"),
     pair_min_volume: str = Query(""),
     pair_max_spread: str = Query(""),
+    sched_sport: str = Query(""),
+    sched_kalshi_only: str = Query(""),
+    sched_day: str = Query(""),
 ):
     active_tab = tab if tab in VALID_TABS else "leads"
     ctx = _tab_context(
@@ -1119,6 +1322,9 @@ def dashboard(
         pair_sort=pair_sort,
         pair_min_volume=pair_min_volume,
         pair_max_spread=pair_max_spread,
+        sched_sport=sched_sport,
+        sched_kalshi_only=sched_kalshi_only,
+        sched_day=sched_day,
     )
     ctx.update(
         {
@@ -1130,6 +1336,7 @@ def dashboard(
             "all_markets": ALL_MARKETS,
             "selected_sports": set(DEFAULT_SPORTS),
             "selected_markets": set(ALL_MARKETS),
+            "sport_scan_hints": _sport_scan_hints_context(),
             "csrf_token": getattr(request.state, "csrf_token", ""),
             "auth_mode": getattr(request.state, "auth_mode", ""),
             **_settings_badge_context(),
@@ -1153,6 +1360,9 @@ def view_tab(
     pair_sort: str = Query("ev"),
     pair_min_volume: str = Query(""),
     pair_max_spread: str = Query(""),
+    sched_sport: str = Query(""),
+    sched_kalshi_only: str = Query(""),
+    sched_day: str = Query(""),
 ):
     return templates.TemplateResponse(
         request,
@@ -1169,6 +1379,9 @@ def view_tab(
             pair_sort=pair_sort,
             pair_min_volume=pair_min_volume,
             pair_max_spread=pair_max_spread,
+            sched_sport=sched_sport,
+            sched_kalshi_only=sched_kalshi_only,
+            sched_day=sched_day,
         ),
     )
 
@@ -1279,7 +1492,46 @@ def run_scan(
             "orders": [],
             "scan_summary": " · ".join(summary_parts),
             "oob_quota": quota_manager.status(),
+            "oob_scan_hints": _sport_scan_hints_context(),
         },
+    )
+
+
+@app.get("/schedule", response_class=HTMLResponse)
+def schedule_partial(
+    request: Request,
+    sched_sport: str = Query(""),
+    sched_kalshi_only: str = Query(""),
+    sched_day: str = Query(""),
+):
+    return templates.TemplateResponse(
+        request,
+        "partials/schedule.html",
+        _schedule_context(
+            sched_sport=sched_sport,
+            sched_kalshi_only=sched_kalshi_only,
+            sched_day=sched_day,
+        ),
+    )
+
+
+@app.post("/schedule/refresh", response_class=HTMLResponse)
+def schedule_refresh(
+    request: Request,
+    sched_sport: str = Form(""),
+    sched_kalshi_only: str = Form(""),
+    sched_day: str = Form(""),
+):
+    return templates.TemplateResponse(
+        request,
+        "partials/schedule.html",
+        _schedule_context(
+            sched_sport=sched_sport,
+            sched_kalshi_only=sched_kalshi_only,
+            sched_day=sched_day,
+            force_refresh=True,
+            force_enabled=True,
+        ),
     )
 
 
@@ -1965,12 +2217,17 @@ def _settings_modal_context(
     save_flash: str | None = None,
     save_ok: bool = True,
     oob_settings_badge: bool = False,
+    oob_watcher_toggle: bool = False,
     submitted_tz: str | None = None,
     submitted_custom: str = "",
+    submitted_gate_enabled: bool | None = None,
+    submitted_max_hours: str | None = None,
+    submitted_min_mins: str | None = None,
 ) -> dict[str, Any]:
     active_tz = time_utils.get_display_timezone_name()
     selected_tz = submitted_tz if submitted_tz is not None else active_tz
     now_utc = datetime.now(UTC)
+    gate_cfg = watcher_controller.get_window_gate_config()
     return {
         **_settings_badge_context(active_tz),
         "selected_timezone": selected_tz,
@@ -1981,9 +2238,26 @@ def _settings_modal_context(
             now_utc, tz_name=active_tz
         ),
         "live_scores_enabled": scores.is_live_scores_enabled(),
+        "watcher_window_gate_enabled": (
+            gate_cfg["enabled"]
+            if submitted_gate_enabled is None
+            else submitted_gate_enabled
+        ),
+        "watcher_pre_tip_max_hours": (
+            f"{gate_cfg['pre_tip_max_hours']:g}"
+            if submitted_max_hours is None
+            else submitted_max_hours
+        ),
+        "watcher_pre_tip_min_mins": (
+            str(gate_cfg["pre_tip_min_mins"])
+            if submitted_min_mins is None
+            else submitted_min_mins
+        ),
+        "watcher": watcher_controller.status(),
         "save_flash": save_flash,
         "save_ok": save_ok,
         "oob_settings_badge": oob_settings_badge,
+        "oob_watcher_toggle": oob_watcher_toggle,
     }
 
 
@@ -2003,8 +2277,78 @@ async def save_settings_modal(request: Request):
     custom_tz = str(form.get("custom_timezone") or "").strip()
     raw_tz = custom_tz or display_tz
 
+    has_gate_fields = (
+        ("watcher_gate_present" in form)
+        or ("watcher_window_gate_enabled" in form)
+        or ("watcher_pre_tip_max_hours" in form)
+        or ("watcher_pre_tip_min_mins" in form)
+    )
+    gate_cfg = watcher_controller.get_window_gate_config()
+    if "watcher_window_gate_enabled" in form:
+        raw_gate_val = str(form.get("watcher_window_gate_enabled") or "").strip().lower()
+        sub_gate_enabled: bool | None = raw_gate_val in ("1", "true", "yes", "on")
+    elif "watcher_gate_present" in form:
+        sub_gate_enabled = False
+    else:
+        sub_gate_enabled = None
+
+    sub_max_hours = (
+        str(form.get("watcher_pre_tip_max_hours") or "").strip()
+        if "watcher_pre_tip_max_hours" in form
+        else None
+    )
+    sub_min_mins = (
+        str(form.get("watcher_pre_tip_min_mins") or "").strip()
+        if "watcher_pre_tip_min_mins" in form
+        else None
+    )
+
     try:
         clean_tz = time_utils.validate_timezone(raw_tz)
+        updates: dict[str, str] = {"display_timezone": clean_tz}
+        if has_gate_fields:
+            eff_gate = (
+                bool(sub_gate_enabled)
+                if sub_gate_enabled is not None
+                else bool(gate_cfg["enabled"])
+            )
+            max_h_str = (
+                sub_max_hours
+                if sub_max_hours is not None
+                else f"{gate_cfg['pre_tip_max_hours']:g}"
+            )
+            min_m_str = (
+                sub_min_mins
+                if sub_min_mins is not None
+                else str(gate_cfg["pre_tip_min_mins"])
+            )
+            try:
+                max_h = float(max_h_str)
+            except ValueError as exc:
+                raise ValueError(
+                    "Watcher Open Window (hours) must be a valid number"
+                ) from exc
+            if not (0.5 <= max_h <= 168.0):
+                raise ValueError(
+                    "Watcher Open Window (hours) must be between 0.5 and 168"
+                )
+            try:
+                min_m = int(float(min_m_str))
+            except ValueError as exc:
+                raise ValueError(
+                    "Watcher Cutoff (mins before tip) must be an integer"
+                ) from exc
+            if not (0 <= min_m <= 180):
+                raise ValueError(
+                    "Watcher Cutoff (mins before tip) must be between 0 and 180"
+                )
+            if min_m >= int(round(max_h * 60.0)):
+                raise ValueError(
+                    "Watcher Cutoff (mins) must be less than Open Window (hours * 60)"
+                )
+            updates["watcher_window_gate_enabled"] = "true" if eff_gate else "false"
+            updates["watcher_pre_tip_max_hours"] = f"{max_h:g}"
+            updates["watcher_pre_tip_min_mins"] = str(min_m)
     except ValueError as exc:
         return templates.TemplateResponse(
             request,
@@ -2013,19 +2357,29 @@ async def save_settings_modal(request: Request):
                 save_flash=str(exc),
                 save_ok=False,
                 oob_settings_badge=False,
+                oob_watcher_toggle=False,
                 submitted_tz=display_tz or None,
                 submitted_custom=custom_tz,
+                submitted_gate_enabled=sub_gate_enabled,
+                submitted_max_hours=sub_max_hours,
+                submitted_min_mins=sub_min_mins,
             ),
         )
 
-    db.set_app_setting("display_timezone", clean_tz)
+    db.set_app_settings(updates)
+    flash_msg = (
+        f"Saved! Display timezone set to {clean_tz}; watcher gate updated."
+        if has_gate_fields
+        else f"Saved! Display timezone set to {clean_tz}."
+    )
     return templates.TemplateResponse(
         request,
         "partials/settings_modal.html",
         _settings_modal_context(
-            save_flash=f"Saved! Display timezone set to {clean_tz}.",
+            save_flash=flash_msg,
             save_ok=True,
             oob_settings_badge=True,
+            oob_watcher_toggle=has_gate_fields,
         ),
         headers={"HX-Trigger": "settingsUpdated"},
     )
@@ -2070,6 +2424,7 @@ def _alerts_config_context(
 ) -> dict[str, Any]:
     ctx = alert_manager.preferences_context()
     pw = pair_watcher_controller.status()
+    sa = schedule_alert_controller.status()
     if submitted is not None:
         ctx["enabled"] = bool(submitted.get("enabled", ctx["enabled"]))
         pw["enabled"] = bool(submitted.get("pair_watcher_enabled", pw["enabled"]))
@@ -2089,12 +2444,16 @@ def _alerts_config_context(
             "pair_max_lockup_hours",
             "pair_cooldown_minutes",
             "quiet_hours",
+            "daily_summary_time",
+            "tipoff_lead_mins",
+            "tipoff_kalshi_only",
         ):
             if fld in submitted and submitted[fld] is not None:
                 ctx[fld] = submitted[fld]
     return {
         **ctx,
         "pair_watcher": pw,
+        "schedule_alerts": sa,
         "alerts": ctx["status"],
         "save_flash": save_flash,
         "save_ok": save_ok,
@@ -2133,9 +2492,17 @@ async def save_alerts_config(request: Request):
         "pair_max_lockup_hours",
         "pair_cooldown_minutes",
         "quiet_hours",
+        "daily_summary_time",
+        "tipoff_lead_mins",
     ):
         if fld in form:
             payload[fld] = str(form.get(fld) or "")
+    if "tipoff_kalshi_only" in form or "schedule_prefs_present" in form:
+        if "tipoff_kalshi_only" in form:
+            raw_k = str(form.get("tipoff_kalshi_only") or "").strip().lower()
+            payload["tipoff_kalshi_only"] = raw_k in ("1", "true", "yes", "on")
+        else:
+            payload["tipoff_kalshi_only"] = False
 
     try:
         alert_manager.update_preferences(payload)

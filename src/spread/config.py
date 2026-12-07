@@ -135,6 +135,21 @@ def _normalize_url(raw: str | None, default: str, name: str) -> str:
 
 
 _QUIET_HOURS_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$")
+_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
+
+
+def validate_hhmm(raw: str | None, name: str = "SPREAD_ALERT_DAILY_SUMMARY_TIME") -> str:
+    """Validate optional HH:MM 24-hour clock string; empty string disables."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    match = _HHMM_RE.match(text)
+    if not match:
+        raise ValueError(f"{name} must be HH:MM (got {text!r})")
+    h, m = (int(g) for g in match.groups())
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"{name} contains invalid hour/minute (got {text!r})")
+    return f"{h:02d}:{m:02d}"
 
 
 def validate_quiet_hours(raw: str | None) -> str:
@@ -189,6 +204,9 @@ class Settings:
     watcher_enabled: bool
     watcher_interval_seconds: int
     watcher_min_edge: float
+    watcher_window_gate_enabled: bool
+    watcher_pre_tip_max_hours: float
+    watcher_pre_tip_min_mins: int
     paper_poll_seconds: int
 
     host: str
@@ -196,6 +214,7 @@ class Settings:
     log_level: str
     display_timezone: str
     live_scores_enabled: bool
+    schedule_enabled: bool
 
     backup_dir: Path
     backup_retain: int
@@ -214,6 +233,7 @@ class Settings:
     alert_cat_edges: bool
     alert_cat_ws_edges: bool
     alert_cat_pairs: bool
+    alert_cat_schedule: bool
     alert_cat_fills: bool
     alert_cat_settlements: bool
     alert_cat_safety: bool
@@ -222,6 +242,10 @@ class Settings:
     alert_cat_quota: bool
     alert_ws_max_fair_age_mins: int
     alert_quiet_hours: str
+    alert_daily_summary_time: str
+    alert_tipoff_lead_mins: int
+    alert_tipoff_kalshi_only: bool
+    schedule_alert_poll_seconds: int
     alert_ws_outage_seconds: int
     alert_loop_error_threshold: int
     alert_login_failure_threshold: int
@@ -448,6 +472,28 @@ def load_settings(
         strictly_positive=True,
         max_value=0.99,
     )
+    watcher_window_gate_enabled = _parse_bool(
+        source.get("SPREAD_WATCHER_WINDOW_GATE_ENABLED"),
+        True,
+    )
+    watcher_pre_tip_max_hours = _parse_float(
+        source.get("SPREAD_WATCHER_PRE_TIP_MAX_HOURS"),
+        "SPREAD_WATCHER_PRE_TIP_MAX_HOURS",
+        4.0,
+        min_value=0.5,
+        max_value=168.0,
+    )
+    watcher_pre_tip_min_mins = _parse_int(
+        source.get("SPREAD_WATCHER_PRE_TIP_MIN_MINS"),
+        "SPREAD_WATCHER_PRE_TIP_MIN_MINS",
+        15,
+        min_value=0,
+        max_value=180,
+    )
+    if watcher_pre_tip_min_mins >= int(round(watcher_pre_tip_max_hours * 60.0)):
+        raise ValueError(
+            "SPREAD_WATCHER_PRE_TIP_MIN_MINS must be less than SPREAD_WATCHER_PRE_TIP_MAX_HOURS * 60"
+        )
     paper_poll_seconds = max(
         15,
         _parse_int(
@@ -473,6 +519,7 @@ def load_settings(
         )
     display_timezone = validate_timezone(source.get("SPREAD_DISPLAY_TIMEZONE"))
     live_scores_enabled = _parse_bool(source.get("SPREAD_LIVE_SCORES_ENABLED"), True)
+    schedule_enabled = _parse_bool(source.get("SPREAD_SCHEDULE_ENABLED"), True)
 
     backup_dir = Path((source.get("SPREAD_BACKUP_DIR") or "backups").strip())
     backup_retain = _parse_int(
@@ -540,6 +587,7 @@ def load_settings(
     alert_cat_edges = _parse_bool(source.get("SPREAD_ALERT_EDGES_ENABLED"), True)
     alert_cat_ws_edges = _parse_bool(source.get("SPREAD_ALERT_WS_EDGES_ENABLED"), True)
     alert_cat_pairs = _parse_bool(source.get("SPREAD_ALERT_PAIRS_ENABLED"), True)
+    alert_cat_schedule = _parse_bool(source.get("SPREAD_ALERT_SCHEDULE_ENABLED"), True)
     alert_cat_fills = _parse_bool(source.get("SPREAD_ALERT_FILLS_ENABLED"), True)
     alert_cat_settlements = _parse_bool(
         source.get("SPREAD_ALERT_SETTLEMENTS_ENABLED"), True
@@ -556,6 +604,31 @@ def load_settings(
         max_value=1440,
     )
     alert_quiet_hours = validate_quiet_hours(source.get("SPREAD_ALERT_QUIET_HOURS"))
+    raw_daily_summary_time = source.get("SPREAD_ALERT_DAILY_SUMMARY_TIME")
+    alert_daily_summary_time = validate_hhmm(
+        "09:00" if raw_daily_summary_time is None else raw_daily_summary_time,
+        "SPREAD_ALERT_DAILY_SUMMARY_TIME",
+    )
+    alert_tipoff_lead_mins = _parse_int(
+        source.get("SPREAD_ALERT_TIPOFF_LEAD_MINS"),
+        "SPREAD_ALERT_TIPOFF_LEAD_MINS",
+        90,
+        min_value=0,
+        max_value=360,
+    )
+    alert_tipoff_kalshi_only = _parse_bool(
+        source.get("SPREAD_ALERT_TIPOFF_KALSHI_ONLY"),
+        True,
+    )
+    schedule_alert_poll_seconds = max(
+        60,
+        _parse_int(
+            source.get("SPREAD_SCHEDULE_ALERT_POLL_SECONDS"),
+            "SPREAD_SCHEDULE_ALERT_POLL_SECONDS",
+            300,
+            min_value=1,
+        ),
+    )
     alert_ws_outage_seconds = _parse_int(
         source.get("SPREAD_ALERT_WS_OUTAGE_SECONDS"),
         "SPREAD_ALERT_WS_OUTAGE_SECONDS",
@@ -778,12 +851,16 @@ def load_settings(
         watcher_enabled=watcher_enabled,
         watcher_interval_seconds=watcher_interval_seconds,
         watcher_min_edge=watcher_min_edge,
+        watcher_window_gate_enabled=watcher_window_gate_enabled,
+        watcher_pre_tip_max_hours=watcher_pre_tip_max_hours,
+        watcher_pre_tip_min_mins=watcher_pre_tip_min_mins,
         paper_poll_seconds=paper_poll_seconds,
         host=host,
         port=port,
         log_level=raw_log_level,
         display_timezone=display_timezone,
         live_scores_enabled=live_scores_enabled,
+        schedule_enabled=schedule_enabled,
         backup_dir=backup_dir,
         backup_retain=backup_retain,
         alerts_enabled=alerts_enabled,
@@ -800,6 +877,7 @@ def load_settings(
         alert_cat_edges=alert_cat_edges,
         alert_cat_ws_edges=alert_cat_ws_edges,
         alert_cat_pairs=alert_cat_pairs,
+        alert_cat_schedule=alert_cat_schedule,
         alert_cat_fills=alert_cat_fills,
         alert_cat_settlements=alert_cat_settlements,
         alert_cat_safety=alert_cat_safety,
@@ -808,6 +886,10 @@ def load_settings(
         alert_cat_quota=alert_cat_quota,
         alert_ws_max_fair_age_mins=alert_ws_max_fair_age_mins,
         alert_quiet_hours=alert_quiet_hours,
+        alert_daily_summary_time=alert_daily_summary_time,
+        alert_tipoff_lead_mins=alert_tipoff_lead_mins,
+        alert_tipoff_kalshi_only=alert_tipoff_kalshi_only,
+        schedule_alert_poll_seconds=schedule_alert_poll_seconds,
         alert_ws_outage_seconds=alert_ws_outage_seconds,
         alert_loop_error_threshold=alert_loop_error_threshold,
         alert_login_failure_threshold=alert_login_failure_threshold,

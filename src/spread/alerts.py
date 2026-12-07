@@ -13,9 +13,10 @@ from urllib.parse import urlencode, urlparse
 import httpx
 
 from spread import db
-from spread.config import settings, validate_quiet_hours
+from spread.config import settings, validate_hhmm, validate_quiet_hours
 from spread.strategy import STRATEGIES, kalshi_fee_per_contract
 from spread.time_utils import (
+    format_countdown_hours,
     get_display_timezone_name,
     get_timezone_abbr,
     get_zoneinfo,
@@ -47,6 +48,9 @@ ALERT_PAIR_MAX_SPREAD_CENTS = settings.alert_pair_max_spread_cents
 ALERT_PAIR_MAX_LOCKUP_HOURS = settings.alert_pair_max_lockup_hours
 ALERT_PAIR_COOLDOWN_MINUTES = settings.alert_pair_cooldown_minutes
 ALERT_PAIR_REARM_DELTA = settings.alert_pair_rearm_delta
+ALERT_DAILY_SUMMARY_TIME = settings.alert_daily_summary_time
+ALERT_TIPOFF_LEAD_MINS = settings.alert_tipoff_lead_mins
+ALERT_TIPOFF_KALSHI_ONLY = settings.alert_tipoff_kalshi_only
 
 VALID_PRIORITIES = ("low", "default", "high", "urgent")
 
@@ -68,6 +72,12 @@ ALERT_CATEGORIES: tuple[dict[str, str], ...] = (
         "label": "0-Credit Pairs & Arbs",
         "description": "Strict taker arbs and liquid +EV maker arbs/middles/condors",
         "default_priority": "high",
+    },
+    {
+        "key": "schedule",
+        "label": "Daily Slate & Tipoff Alerts",
+        "description": "Morning slate summary and pre-tipoff scan window reminders (0 cr)",
+        "default_priority": "default",
     },
     {
         "key": "fills",
@@ -111,6 +121,7 @@ DEFAULT_CATEGORY_FLAGS: dict[str, bool] = {
     "edges": settings.alert_cat_edges,
     "ws_edges": settings.alert_cat_ws_edges,
     "pairs": settings.alert_cat_pairs,
+    "schedule": settings.alert_cat_schedule,
     "fills": settings.alert_cat_fills,
     "settlements": settings.alert_cat_settlements,
     "safety": settings.alert_cat_safety,
@@ -123,6 +134,8 @@ EVENT_TO_CATEGORY: dict[str, str] = {
     "edge": "edges",
     "ws_edge": "ws_edges",
     "pair": "pairs",
+    "schedule_digest": "schedule",
+    "schedule_tipoff": "schedule",
     "fill": "fills",
     "order_cancel": "fills",
     "settlement": "settlements",
@@ -136,6 +149,8 @@ _DEFAULT_TAGS: dict[str, str] = {
     "edge": "chart_with_upwards_trend",
     "ws_edge": "chart_with_upwards_trend",
     "pair": "dart",
+    "schedule_digest": "calendar",
+    "schedule_tipoff": "alarm_clock",
     "fill": "white_check_mark",
     "order_cancel": "x",
     "settlement": "trophy",
@@ -463,6 +478,36 @@ class AlertManager:
             return str(eff["quiet_hours"]).strip()
         return str(ALERT_QUIET_HOURS or "").strip()
 
+    def get_daily_summary_time(self, *, prefs: dict[str, str] | None = None) -> str:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        if "daily_summary_time" in eff:
+            try:
+                return validate_hhmm(eff["daily_summary_time"], "Daily Summary Time")
+            except ValueError:
+                pass
+        try:
+            return validate_hhmm(ALERT_DAILY_SUMMARY_TIME, "Daily Summary Time")
+        except ValueError:
+            return ""
+
+    def get_tipoff_lead_mins(self, *, prefs: dict[str, str] | None = None) -> int:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        return max(
+            0,
+            min(
+                360,
+                _parse_int_pref(eff, "tipoff_lead_mins", int(ALERT_TIPOFF_LEAD_MINS)),
+            ),
+        )
+
+    def get_tipoff_kalshi_only(self, *, prefs: dict[str, str] | None = None) -> bool:
+        eff = db.get_alert_preferences() if prefs is None else prefs
+        if "tipoff_kalshi_only" in eff:
+            return _parse_bool_pref(
+                eff["tipoff_kalshi_only"], bool(ALERT_TIPOFF_KALSHI_ONLY)
+            )
+        return bool(ALERT_TIPOFF_KALSHI_ONLY)
+
     def get_ws_outage_seconds(self, *, prefs: dict[str, str] | None = None) -> int:
         eff = db.get_alert_preferences() if prefs is None else prefs
         return max(
@@ -574,6 +619,9 @@ class AlertManager:
             ),
             "pair_cooldown_minutes": self.get_pair_cooldown_minutes(prefs=prefs),
             "quiet_hours": self.get_quiet_hours(prefs=prefs),
+            "daily_summary_time": self.get_daily_summary_time(prefs=prefs),
+            "tipoff_lead_mins": self.get_tipoff_lead_mins(prefs=prefs),
+            "tipoff_kalshi_only": self.get_tipoff_kalshi_only(prefs=prefs),
             "display_timezone": tz_name,
             "display_timezone_abbr": get_timezone_abbr(tz_name),
             "categories": categories,
@@ -690,6 +738,27 @@ class AlertManager:
 
         if "quiet_hours" in data:
             updates["quiet_hours"] = validate_quiet_hours(str(data["quiet_hours"]))
+
+        if "daily_summary_time" in data:
+            updates["daily_summary_time"] = validate_hhmm(
+                str(data["daily_summary_time"]),
+                "Daily Summary Time",
+            )
+
+        if "tipoff_lead_mins" in data:
+            try:
+                lead_mins = int(str(data["tipoff_lead_mins"]).strip())
+            except ValueError as exc:
+                raise ValueError("Tipoff Lead (mins) must be an integer") from exc
+            if not (0 <= lead_mins <= 360):
+                raise ValueError("Tipoff Lead (mins) must be between 0 and 360")
+            updates["tipoff_lead_mins"] = str(lead_mins)
+
+        if "tipoff_kalshi_only" in data:
+            k_only = _parse_bool_pref(
+                data["tipoff_kalshi_only"], bool(ALERT_TIPOFF_KALSHI_ONLY)
+            )
+            updates["tipoff_kalshi_only"] = "true" if k_only else "false"
 
         db.set_alert_preferences(updates)
         if new_enabled is not None:
@@ -1800,6 +1869,176 @@ class AlertManager:
             metadata={"subtype": subtype, **(metadata or {})},
             click_url=click_url,
             actions=actions,
+            http_client=http_client,
+        )
+        return bool(res.get("sent"))
+
+    def notify_daily_slate_summary(
+        self,
+        day_summary: dict[str, Any],
+        *,
+        quota_status: dict[str, Any] | None = None,
+        force: bool = False,
+        now: datetime | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> bool:
+        total_games = int(day_summary.get("total_games") or 0)
+        if total_games <= 0 and not force:
+            return False
+
+        date_iso = str(day_summary.get("date_iso") or "")
+        short_day = str(day_summary.get("short_day") or "")
+        short_date = str(day_summary.get("short_date") or date_iso)
+        kalshi_listed = int(day_summary.get("kalshi_listed_games") or 0)
+        sport_counts = day_summary.get("sport_counts") or {}
+        kalshi_sport_keys = list(day_summary.get("kalshi_sport_keys") or [])
+        active_sport_keys = list(day_summary.get("active_sport_keys") or [])
+        est_credits = int(day_summary.get("est_credits") or 0)
+        waves = list(day_summary.get("waves") or [])
+
+        sport_breakdown = ", ".join(
+            f"{sp} {cnt}" for sp, cnt in sport_counts.items()
+        )
+        title_date = f"{short_day}, {short_date}".strip(", ")
+        title = (
+            f"Daily Slate ({title_date}): {total_games} games ({sport_breakdown})"
+            if sport_breakdown
+            else f"Daily Slate ({title_date}): {total_games} games"
+        )
+
+        active_labels = [
+            sk.split("_")[-1].upper()
+            for sk in (kalshi_sport_keys or active_sport_keys)
+        ]
+        lines = [
+            (
+                f"Kalshi Listed: {kalshi_listed}/{total_games} · "
+                f"Active: {', '.join(active_labels) or 'None'} (Est. <= {est_credits} cr)"
+            )
+        ]
+        for w in waves[:4]:
+            lines.append(
+                f"- {w.get('label')} ({w.get('time_range_display')}): "
+                f"{w.get('game_count', 0)}g, {w.get('kalshi_listed_count', 0)} on Kalshi · "
+                f"Scan {w.get('scan_window_display')}"
+            )
+        if len(waves) > 4:
+            lines.append(f"... +{len(waves) - 4} more wave(s)")
+        if quota_status:
+            lines.append(
+                f"Odds API Quota: {quota_status.get('remaining', '?')} left · "
+                f"Today {quota_status.get('daily_used', 0)}/{quota_status.get('daily_cap', '?')} cr "
+                f"({quota_status.get('throttle_mode', '')})"
+            )
+
+        click_url = self.build_app_url("/?tab=schedule")
+        actions = [("Open Schedule", click_url)] if click_url else None
+        res = self.send(
+            "schedule_digest",
+            title,
+            "\n".join(lines),
+            category="schedule",
+            priority="default",
+            tags="calendar",
+            dedup_key=f"sched:daily:{date_iso}",
+            cooldown_minutes=0,
+            metadata={
+                "date_iso": date_iso,
+                "total_games": total_games,
+                "kalshi_listed_games": kalshi_listed,
+                "est_credits": est_credits,
+            },
+            click_url=click_url,
+            actions=actions,
+            force=force,
+            now=now,
+            http_client=http_client,
+        )
+        return bool(res.get("sent"))
+
+    def notify_tipoff_wave(
+        self,
+        wave: dict[str, Any],
+        *,
+        quota_status: dict[str, Any] | None = None,
+        force: bool = False,
+        now: datetime | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> bool:
+        wave_id = str(wave.get("wave_id") or "")
+        label = str(wave.get("label") or "Tipoff Wave")
+        mins_until = float(wave.get("mins_until_first") or 0.0)
+        countdown = (
+            format_countdown_hours(mins_until / 60.0)
+            if mins_until > 0.0
+            else "Soon"
+        )
+        sports = [str(s) for s in (wave.get("sports") or [])]
+        sports_csv = ", ".join(sports) or "Sports"
+        sport_counts = wave.get("sport_counts") or {}
+        time_range = str(wave.get("time_range_display") or "")
+        game_count = int(wave.get("game_count") or 0)
+        kalshi_listed = int(wave.get("kalshi_listed_count") or 0)
+        est_credits = int(wave.get("est_credits") or 0)
+        games = list(wave.get("games") or [])
+
+        title = f"Scan Window: {label} in {countdown} ({sports_csv})"
+        sport_counts_txt = ", ".join(
+            f"{sp} {cnt}" for sp, cnt in sport_counts.items()
+        )
+        quota_txt = ""
+        if quota_status:
+            quota_txt = (
+                f" · Quota {quota_status.get('daily_used', 0)}/{quota_status.get('daily_cap', '?')} today "
+                f"({quota_status.get('remaining', '?')} left)"
+            )
+        lines = [
+            f"Tipoff: {time_range} · {game_count} game(s), {kalshi_listed} on Kalshi",
+            f"Targets: {sport_counts_txt or sports_csv} · Est. <= {est_credits} cr{quota_txt}",
+        ]
+        sample_games = sorted(
+            games,
+            key=lambda g: (
+                not bool(g.get("kalshi_listed")),
+                str(g.get("start_time_utc") or ""),
+            ),
+        )
+        for g in sample_games[:4]:
+            match_txt = str(g.get("short_matchup") or g.get("matchup") or "")
+            time_txt = str(g.get("start_time_short") or "")
+            k_tag = " [Kalshi]" if g.get("kalshi_listed") else ""
+            lines.append(f"- {match_txt} ({time_txt}){k_tag}")
+        if len(games) > 4:
+            lines.append(f"+{len(games) - 4} more in wave")
+
+        sched_url = self.build_app_url("/?tab=schedule")
+        leads_url = self.build_app_url("/?tab=leads")
+        actions: list[tuple[str, str]] = []
+        if sched_url:
+            actions.append(("Open Schedule", sched_url))
+        if leads_url:
+            actions.append(("Open Leads", leads_url))
+
+        res = self.send(
+            "schedule_tipoff",
+            title,
+            "\n".join(lines),
+            category="schedule",
+            priority="default",
+            tags="alarm_clock",
+            dedup_key=f"sched:tipoff:{wave_id}",
+            cooldown_minutes=0,
+            metadata={
+                "wave_id": wave_id,
+                "label": label,
+                "game_count": game_count,
+                "kalshi_listed_count": kalshi_listed,
+                "est_credits": est_credits,
+            },
+            click_url=sched_url,
+            actions=actions or None,
+            force=force,
+            now=now,
             http_client=http_client,
         )
         return bool(res.get("sent"))
