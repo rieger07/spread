@@ -241,13 +241,11 @@ class Phase6PairsTests(unittest.TestCase):
         self.assertIn(no_key, by_key)
 
         yes_opp = by_key[yes_key]
-        # Taker: 0.48 + 0.48 = 0.96, fee 0.02 + 0.02 = 0.04? Wait: 0.07*0.48*0.52 = 0.01747 -> 0.02 each = 0.04?
-        # Wait: floor = 1.00 - 0.96 - 0.04 = 0.00? Let's verify exact fee: 0.07 * 1 * 0.48 * 0.52 = 0.017472 -> ceil = 0.02!
-        # Maker: 0.47 + 0.47 = 0.94, fee 0.01 + 0.01 = 0.02 -> floor_pnl = +0.04!
+        # Maker: 0.47 + 0.47 = 0.94, sub-cent fee 0.0044 + 0.0044 = 0.0088 -> floor_pnl = +0.0512!
         self.assertTrue(yes_opp.is_strict_maker_arb)
         self.assertAlmostEqual(yes_opp.maker_total_cost, 0.94, places=4)
-        self.assertAlmostEqual(yes_opp.maker_total_fee, 0.02, places=4)
-        self.assertAlmostEqual(yes_opp.maker_floor_pnl, 0.04, places=4)
+        self.assertAlmostEqual(yes_opp.maker_total_fee, 0.0088, places=4)
+        self.assertAlmostEqual(yes_opp.maker_floor_pnl, 0.0512, places=4)
         self.assertAlmostEqual(yes_opp.taker_total_cost, 0.96, places=4)
         self.assertIn("Mirror saving:", yes_opp.mirror_note)
         self.assertIn("NO", yes_opp.mirror_note)
@@ -364,12 +362,12 @@ class Phase6PairsTests(unittest.TestCase):
         bos_mid = next(p for p in middles_nba if p.leg1_ticker.endswith("-BOS"))
         lal_mid = next(p for p in middles_nba if p.leg1_ticker.endswith("-LAL"))
 
-        # BOS: ML 50c + (-1.5 NO) 51c -> maker 49c + 50c = 99c + 2c fee = $1.01 -> floor -0.01
-        # middle_prior_prob = 0.035 (at p=0.50 bell=1.0) -> maker_middle_ev = +0.025!
-        self.assertFalse(bos_mid.is_strict_maker_arb)
+        # BOS: ML 50c + (-1.5 NO) 51c -> maker 49c + 50c = 99c + sub-cent fee $0.0088 = $0.9988 -> floor +0.0012
+        # middle_prior_prob = 0.035 (at p=0.50 bell=1.0) -> maker_middle_ev = +0.0362!
+        self.assertTrue(bos_mid.is_strict_maker_arb)
         self.assertAlmostEqual(bos_mid.middle_prior_prob, 0.035, places=4)
-        self.assertAlmostEqual(bos_mid.maker_floor_pnl, -0.01, places=4)
-        self.assertAlmostEqual(bos_mid.maker_middle_ev, 0.025, places=4)
+        self.assertAlmostEqual(bos_mid.maker_floor_pnl, 0.0012, places=4)
+        self.assertAlmostEqual(bos_mid.maker_middle_ev, 0.0362, places=4)
         self.assertIn("Historical Margin Prior", bos_mid.middle_label)
 
         # LAL strict inversion: ML 45c + (-1.5 NO) 50c -> taker 0.95 + 0.04 = 0.99 -> floor +0.01!
@@ -469,8 +467,8 @@ class Phase6PairsTests(unittest.TestCase):
         # NHL single-team exact-1 prior is 0.20 (half of ~40% game rate) -> not +0.19 fake EV!
         self.assertAlmostEqual(nhl_mids[0].middle_prior_prob, 0.20, places=4)
         self.assertIn("~40% game 1-goal/OT rate", nhl_mids[0].middle_label)
-        # Maker cost: 0.49 + 0.65 = 1.14 + 0.02 fee = 1.16 -> floor -0.16, EV = +0.04
-        self.assertAlmostEqual(nhl_mids[0].maker_middle_ev, 0.04, places=4)
+        # Maker cost: 0.49 + 0.65 = 1.14 + 0.0084 sub-cent fee = 1.1484 -> floor -0.1484, EV = +0.0516
+        self.assertAlmostEqual(nhl_mids[0].maker_middle_ev, 0.0516, places=4)
 
     def test_nfl_spread_ladder_key_numbers_and_non_adjacent_filtering(self) -> None:
         future_iso, t_date = _future_iso(8)
@@ -585,26 +583,46 @@ class Phase6PairsTests(unittest.TestCase):
             ]
 
         # At 50c ask -> Maker 49c + 49c = 98c (2c gross edge).
-        # Whole-cent fees: 1c + 1c = 2c -> floor_pnl = $0.00 (not strict arb).
+        # Whole-cent mode (subcent_fees=False): 1c + 1c = 2c -> floor_pnl = $0.00 (not strict arb).
         with patch(
             "spread.scanner.fetch_kalshi_markets",
             side_effect=lambda _c, s: _mk_markets(False) if s == "KXNBAGAME" else [],
         ):
-            rep_int = pairs.scan_kalshi_pairs(sports=["basketball_nba"], min_ev=-0.10)
-        yes_int = next(p for p in rep_int.opportunities if p.leg1_side == "YES")
-        self.assertAlmostEqual(yes_int.maker_total_cost, 0.98, places=4)
-        self.assertAlmostEqual(yes_int.maker_total_fee, 0.02, places=4)
-        self.assertAlmostEqual(yes_int.maker_floor_pnl, 0.0, places=4)
-        self.assertFalse(yes_int.is_strict_maker_arb)
+            rep_whole = pairs.scan_kalshi_pairs(
+                sports=["basketball_nba"], min_ev=-0.10, subcent_fees=False
+            )
+        yes_whole = next(p for p in rep_whole.opportunities if p.leg1_side == "YES")
+        self.assertAlmostEqual(yes_whole.maker_total_cost, 0.98, places=4)
+        self.assertAlmostEqual(yes_whole.maker_total_fee, 0.02, places=4)
+        self.assertAlmostEqual(yes_whole.maker_floor_pnl, 0.0, places=4)
+        self.assertFalse(yes_whole.is_strict_maker_arb)
 
-        # Sub-cent ($0.0001) fees: 0.0175*0.49*0.51 = 0.00437 -> ceil($0.0044) each -> $0.0088 total!
-        # Floor P&L = 1.00 - 0.98 - 0.0088 = +$0.0112 -> strict maker arb!
+        # Sub-cent ($0.0001) fees apply across whole-contract markets too (fractional_trading_enabled=False):
+        # 0.0175*0.49*0.51 = 0.00437 -> ceil($0.0044) each -> $0.0088 total, floor_pnl = +$0.0112!
+        with patch(
+            "spread.scanner.fetch_kalshi_markets",
+            side_effect=lambda _c, s: _mk_markets(False) if s == "KXNBAGAME" else [],
+        ):
+            rep_int = pairs.scan_kalshi_pairs(
+                sports=["basketball_nba"], min_ev=-0.10, subcent_fees=True
+            )
+        yes_int = next(p for p in rep_int.opportunities if p.leg1_side == "YES")
+        self.assertFalse(yes_int.leg1_fractional)
+        self.assertAlmostEqual(yes_int.maker_total_cost, 0.98, places=4)
+        self.assertAlmostEqual(yes_int.maker_total_fee, 0.0088, places=4)
+        self.assertAlmostEqual(yes_int.maker_floor_pnl, 0.0112, places=4)
+        self.assertTrue(yes_int.is_strict_maker_arb)
+
+        # Fractional markets with sub-cent ($0.0001) fees match the same fee math while marking leg1_fractional=True
         with patch(
             "spread.scanner.fetch_kalshi_markets",
             side_effect=lambda _c, s: _mk_markets(True) if s == "KXNBAGAME" else [],
         ):
-            rep_frac = pairs.scan_kalshi_pairs(sports=["basketball_nba"], min_ev=-0.10)
+            rep_frac = pairs.scan_kalshi_pairs(
+                sports=["basketball_nba"], min_ev=-0.10, subcent_fees=True
+            )
         yes_frac = next(p for p in rep_frac.opportunities if p.leg1_side == "YES")
+        self.assertTrue(yes_frac.leg1_fractional)
         self.assertAlmostEqual(yes_frac.maker_total_cost, 0.98, places=4)
         self.assertAlmostEqual(yes_frac.maker_total_fee, 0.0088, places=4)
         self.assertAlmostEqual(yes_frac.maker_floor_pnl, 0.0112, places=4)

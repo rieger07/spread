@@ -1171,8 +1171,6 @@ class AlertManager:
         from spread import kalshi as kalshi_mod
 
         max_age_mins = self.get_ws_max_fair_age_mins()
-        snap = db.get_kalshi_quote(ticker)
-        snap_frac = snap.get("fractional_enabled")
         maker_strat = STRATEGIES["maker_1c_2pct"]
         taker_strat = STRATEGIES["taker_3pct"]
 
@@ -1203,11 +1201,7 @@ class AlertManager:
                 continue
 
             row_keys = set(row.keys())
-            row_frac = row["fractional_enabled"] if "fractional_enabled" in row_keys else None
-            is_frac = bool(kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS) and bool(
-                snap_frac if snap_frac is not None else row_frac
-            )
-            use_subcent = bool(kalshi_mod.SUBCENT_FEES) and is_frac
+            use_subcent = bool(kalshi_mod.SUBCENT_FEES)
 
             fair_prob = float(row["fair_prob"])
             maker_price = max(

@@ -913,7 +913,7 @@ class MarketMakerEngine:
             else snap.get("fractional_enabled")
         )
         allow_frac = bool(kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS) and market_frac
-        subcent = bool(kalshi_mod.SUBCENT_FEES) and allow_frac
+        subcent = bool(kalshi_mod.SUBCENT_FEES)
 
         plan = compute_two_sided_quotes(
             ticker=ticker,

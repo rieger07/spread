@@ -23,7 +23,7 @@ from spread.kalshi import (
 )
 from spread.paper import paper_sim_controller
 from spread.quota import quota_manager
-from spread.scanner import kalshi_taker_fee, scan_edges_with_report
+from spread.scanner import scan_edges_with_report
 from spread.schedule import schedule_manager
 from spread.scores import live_score_manager
 from spread.security import (
@@ -184,6 +184,10 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
     snaps = db.get_kalshi_snapshots([item["kalshi_ticker"] for item in raw_items])
     sizing = _sizing_context() if raw_items else None
 
+    maker_strat = STRATEGIES["maker_1c_2pct"]
+    taker_strat = STRATEGIES["taker_3pct"]
+    use_subcent = bool(kalshi_mod.SUBCENT_FEES)
+
     formatted: list[dict[str, Any]] = []
     for item in raw_items:
         side = str(item.get("side") or "YES").strip().upper()
@@ -208,9 +212,24 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
 
         if live_side_ask is not None and 0.01 <= live_side_ask <= 0.99:
             item["kalshi_ask"] = live_side_ask
-            fee = kalshi_taker_fee(live_side_ask)
+            fee = kalshi_fee_per_contract(
+                live_side_ask,
+                reference_stake=kalshi_mod.MAX_ORDER_DOLLARS,
+                coeff=taker_strat.taker_fee_coeff,
+                subcent=use_subcent,
+            )
             item["est_fee"] = fee
             item["net_edge"] = float(item["fair_prob"]) - live_side_ask - fee
+        else:
+            ask_fallback = float(item["kalshi_ask"])
+            fee = kalshi_fee_per_contract(
+                ask_fallback,
+                reference_stake=kalshi_mod.MAX_ORDER_DOLLARS,
+                coeff=taker_strat.taker_fee_coeff,
+                subcent=use_subcent,
+            )
+            item["est_fee"] = fee
+            item["net_edge"] = float(item["fair_prob"]) - ask_fallback - fee
 
         item["side"] = side
         item["kalshi_bid"] = live_side_bid
@@ -238,13 +257,10 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
         maker_price_dec = Decimal(f"{max(0.01, raw_maker):.2f}")
         taker_price_dec = Decimal(f"{max(0.01, min(0.99, ask_num)):.2f}")
 
-        maker_strat = STRATEGIES["maker_1c_2pct"]
-        taker_strat = STRATEGIES["taker_3pct"]
         snap_frac = snap.get("fractional_enabled")
         is_fractional = bool(kalshi_mod.ALLOW_FRACTIONAL_CONTRACTS) and bool(
             snap_frac if snap_frac is not None else item.get("fractional_enabled")
         )
-        use_subcent = bool(kalshi_mod.SUBCENT_FEES) and is_fractional
         item["fractional_enabled"] = is_fractional
 
         maker_fee = kalshi_fee_per_contract(
@@ -283,13 +299,27 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
                 allow_fractional=is_fractional,
                 subcent_fees=use_subcent,
             )
+            m_contracts_dec = Decimal(str(m_kelly["contracts"]))
+            if m_contracts_dec > Decimal("0"):
+                eff_maker_fee = float(m_kelly["fee_dollars"]) / float(m_contracts_dec)
+                item["maker_fee"] = eff_maker_fee
+                item["maker_net_edge"] = (
+                    float(item["fair_prob"]) - float(maker_price_dec) - eff_maker_fee
+                )
+            t_contracts_dec = Decimal(str(t_kelly["contracts"]))
+            if t_contracts_dec > Decimal("0"):
+                eff_taker_fee = float(t_kelly["fee_dollars"]) / float(t_contracts_dec)
+                item["est_fee"] = eff_taker_fee
+                item["net_edge"] = (
+                    float(item["fair_prob"]) - float(taker_price_dec) - eff_taker_fee
+                )
             item["maker_kelly_stake"] = f"{m_kelly['stake_dollars']:.2f}"
             item["maker_kelly_label"] = format_kelly_label(
                 m_kelly, maker_price_dec, allow_fractional=is_fractional
             )
             item["maker_kelly_contracts"] = (
                 format_contracts(m_kelly["contracts"])
-                if Decimal(str(m_kelly["contracts"])) > Decimal("0")
+                if m_contracts_dec > Decimal("0")
                 else ""
             )
             item["maker_kelly_ev"] = f"{m_kelly['expected_ev_dollars']:+.2f}"
@@ -300,14 +330,14 @@ def _format_edges(rows: list, sort_by: str = "date_edge") -> list[dict[str, Any]
             )
             item["taker_kelly_contracts"] = (
                 format_contracts(t_kelly["contracts"])
-                if Decimal(str(t_kelly["contracts"])) > Decimal("0")
+                if t_contracts_dec > Decimal("0")
                 else ""
             )
             item["taker_kelly_ev"] = f"{t_kelly['expected_ev_dollars']:+.2f}"
             item["taker_kelly_pct"] = t_kelly["kelly_pct"]
             item["default_stake"] = (
                 f"{m_kelly['stake_dollars']:.2f}"
-                if Decimal(str(m_kelly["contracts"])) > Decimal("0")
+                if m_contracts_dec > Decimal("0")
                 and m_kelly["stake_dollars"] > Decimal("0.00")
                 else "1.00"
             )

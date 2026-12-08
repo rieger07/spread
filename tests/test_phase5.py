@@ -31,6 +31,11 @@ class Phase5Tests(unittest.TestCase):
         self._orig_min_reserve = kalshi.MIN_CASH_RESERVE_DOLLARS
         self._orig_kelly = kalshi.KELLY_FRACTION
         self._orig_enforce_depth = kalshi.ENFORCE_TAKER_DEPTH
+        self._orig_allow_frac_k = kalshi.ALLOW_FRACTIONAL_CONTRACTS
+        self._orig_subcent_k = kalshi.SUBCENT_FEES
+        self._orig_allow_frac_s = scanner.ALLOW_FRACTIONAL_CONTRACTS
+        self._orig_subcent_s = scanner.SUBCENT_FEES
+        self._orig_max_order_s = scanner.MAX_ORDER_DOLLARS
         self._orig_configured = kalshi.kalshi_client.configured
         self._orig_alerts_enabled = alerts.alert_manager.enabled
         self._orig_alert_provider = alerts.ALERT_PROVIDER
@@ -51,6 +56,11 @@ class Phase5Tests(unittest.TestCase):
         kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("10.00")
         kalshi.KELLY_FRACTION = 0.25
         kalshi.ENFORCE_TAKER_DEPTH = False
+        kalshi.ALLOW_FRACTIONAL_CONTRACTS = True
+        kalshi.SUBCENT_FEES = True
+        scanner.ALLOW_FRACTIONAL_CONTRACTS = True
+        scanner.SUBCENT_FEES = True
+        scanner.MAX_ORDER_DOLLARS = Decimal("5.00")
         alerts.ALERT_TOKEN = ""
         kalshi.kalshi_client.invalidate_balance_cache()
         kalshi.kalshi_client._orderbook_cache.clear()
@@ -66,6 +76,11 @@ class Phase5Tests(unittest.TestCase):
         kalshi.MIN_CASH_RESERVE_DOLLARS = self._orig_min_reserve
         kalshi.KELLY_FRACTION = self._orig_kelly
         kalshi.ENFORCE_TAKER_DEPTH = self._orig_enforce_depth
+        kalshi.ALLOW_FRACTIONAL_CONTRACTS = self._orig_allow_frac_k
+        kalshi.SUBCENT_FEES = self._orig_subcent_k
+        scanner.ALLOW_FRACTIONAL_CONTRACTS = self._orig_allow_frac_s
+        scanner.SUBCENT_FEES = self._orig_subcent_s
+        scanner.MAX_ORDER_DOLLARS = self._orig_max_order_s
         kalshi.kalshi_client.configured = self._orig_configured
         kalshi.kalshi_client._orderbook_cache.clear()
         alerts.alert_manager.enabled = self._orig_alerts_enabled
@@ -988,10 +1003,11 @@ class Phase5Tests(unittest.TestCase):
         self.assertEqual(p_row["team"], "Chicago Blackhawks")
         self.assertEqual(p_row["book_source"], "sharp (lowvig, pinnacle)")
         self.assertAlmostEqual(float(p_row["kalshi_ask_at_bet"]), 0.29, places=2)
-        self.assertAlmostEqual(float(p_row["net_edge_at_bet"]), 0.05, places=4)  # 0.34 - 0.28 - 0.01
-        self.assertEqual(p_row["expected_ev_dollars"], "0.05")
+        self.assertAlmostEqual(float(p_row["net_edge_at_bet"]), 0.0564, places=4)  # 0.34 - 0.28 - 0.0036
+        self.assertEqual(p_row["fee_dollars"], "0.0036")
+        self.assertEqual(p_row["expected_ev_dollars"], "0.06")
 
-        # Amend paper order qty 1 -> 5 (fee becomes 0.02 for 5x @ 0.28)
+        # Amend paper order qty 1 -> 5 (sub-cent fee becomes 0.0177 for 5x @ 0.28)
         amend_res = kalshi.kalshi_client.amend_order(
             order_id=str(p_id),
             ticker="KX-HIST-SHARP",
@@ -1001,8 +1017,8 @@ class Phase5Tests(unittest.TestCase):
         self.assertTrue(amend_res["ok"])
         p_amended = db.get_paper_order(p_id)
         assert p_amended is not None
-        self.assertEqual(p_amended["fee_dollars"], "0.02")
-        self.assertEqual(p_amended["expected_ev_dollars"], "0.28")  # 5*(0.34-0.28)-0.02
+        self.assertEqual(p_amended["fee_dollars"], "0.0177")
+        self.assertEqual(p_amended["expected_ev_dollars"], "0.28")  # 5*(0.34-0.28)-0.0177
 
         # 3. Legacy row without stored provenance gets team/book_source backfilled on init_db()
         with db.get_conn() as conn:
@@ -1042,8 +1058,8 @@ class Phase5Tests(unittest.TestCase):
         # 4. Analytics summary before/after settlement & open exposure
         perf_open = db.get_performance_analytics("paper")
         self.assertEqual(perf_open["open_count"], 2)
-        self.assertEqual(perf_open["open_exposure"], "3.04")  # (1.40+0.02) + (1.60+0.02)
-        self.assertAlmostEqual(perf_open["all_avg_entry_edge_pct"], 7.55, places=2)
+        self.assertEqual(perf_open["open_exposure"], "3.04")  # (1.40+0.0177) + (1.60+0.02)
+        self.assertAlmostEqual(perf_open["all_avg_entry_edge_pct"], 7.58, places=2)
 
         db.settle_paper_order(
             next(x["id"] for x in hist_paper if x["ticker"] == "KX-HIST-SHARP"),
@@ -1053,7 +1069,7 @@ class Phase5Tests(unittest.TestCase):
         )
         perf_after = db.get_performance_analytics("paper")
         self.assertEqual(perf_after["by_source"][0]["label"], "sharp")
-        self.assertAlmostEqual(perf_after["avg_entry_edge_pct"], 5.6, places=1)
+        self.assertAlmostEqual(perf_after["avg_entry_edge_pct"], 5.65, places=2)
 
         # 5. Prod order placement provenance + settlement fill verification safeguard
         kalshi.TRADING_MODE = "prod"
@@ -1095,7 +1111,8 @@ class Phase5Tests(unittest.TestCase):
         assert prod_row is not None
         self.assertEqual(prod_row["team"], "Chicago Blackhawks")
         self.assertEqual(prod_row["book_source"], "sharp (lowvig, pinnacle)")
-        self.assertEqual(prod_row["expected_ev_dollars"], "0.22")  # 4*(0.34-0.28)-0.02
+        self.assertEqual(prod_row["fee_dollars"], "0.0142")
+        self.assertEqual(prod_row["expected_ev_dollars"], "0.23")  # 4*(0.34-0.28)-0.0142
 
         # Add a second open prod order that canceled unfilled on Kalshi
         db.record_order(
@@ -1135,8 +1152,8 @@ class Phase5Tests(unittest.TestCase):
         settled_partial = db.get_order_by_kalshi_id("ORD-FILLED-PARTIAL")
         assert settled_partial is not None
         self.assertEqual(settled_partial["contracts"], 2)
-        self.assertEqual(settled_partial["fee_dollars"], "0.01")
-        self.assertEqual(settled_partial["settled_pnl_dollars"], "1.43")  # 2 - 0.56 - 0.01
+        self.assertEqual(settled_partial["fee_dollars"], "0.0071")
+        self.assertEqual(settled_partial["settled_pnl_dollars"], "1.43")  # 2 - 0.56 - 0.0071
 
         # Verify /history?source=sharp endpoint filters cleanly
         with patch.dict(
@@ -1845,7 +1862,7 @@ class Phase5Tests(unittest.TestCase):
             self.assertAlmostEqual(
                 opp_frac.maker_net_edge or 0.0, 0.030627, places=5
             )
-            self.assertAlmostEqual(opp_frac.net_edge, 0.007, places=4)
+            self.assertAlmostEqual(opp_frac.net_edge, 0.0075, places=4)
 
             with patch(
                 "spread.scanner.fetch_kalshi_markets",
@@ -1859,7 +1876,25 @@ class Phase5Tests(unittest.TestCase):
                 )
             self.assertEqual(len(rep_maker_int.opportunities), 1)
             opp_int = rep_maker_int.opportunities[0]
-            self.assertAlmostEqual(opp_int.maker_net_edge or 0.0, 0.030, places=5)
+            self.assertAlmostEqual(opp_int.maker_net_edge or 0.0, 0.030627, places=5)
+
+            with (
+                patch.object(scanner, "SUBCENT_FEES", False),
+                patch(
+                    "spread.scanner.fetch_kalshi_markets",
+                    side_effect=lambda _c, s: int_markets if s == "KXNBAGAME" else [],
+                ),
+            ):
+                rep_maker_whole = scanner.scan_edges_with_report(
+                    sports=["basketball_nba"],
+                    market_types=["ML"],
+                    min_edge=0.02,
+                    respect_quota=False,
+                )
+            self.assertEqual(len(rep_maker_whole.opportunities), 1)
+            opp_whole = rep_maker_whole.opportunities[0]
+            self.assertAlmostEqual(opp_whole.maker_net_edge or 0.0, 0.030, places=5)
+            self.assertAlmostEqual(opp_whole.net_edge, 0.007, places=4)
 
             with patch(
                 "spread.scanner.fetch_kalshi_markets",
@@ -1949,3 +1984,163 @@ class Phase5Tests(unittest.TestCase):
                 self.assertEqual(r_dash.status_code, 200)
                 self.assertIn("Maker Min %", r_dash.text)
                 self.assertIn('value="2.0"', r_dash.text)
+
+    def test_subcent_fees_decoupled_from_fractional_and_card_guard_parity(self) -> None:
+        future = (datetime.now(UTC) + timedelta(days=5)).isoformat()
+        now = datetime.now(UTC).isoformat()
+
+        # 1. Whole-contract sports market (fractional_enabled=False) at 71c/72c with 73.85% fair prob:
+        #    - Under SUBCENT_FEES=True, 1x fee is $0.0037 (0.37%), so maker net edge = +2.48% (>= 2.0%).
+        #    - Card edge & guard edge match, and both YES and NO orders at $0.71 succeed.
+        #    - Fractional contract quantities remain blocked when fractional_enabled=False.
+        #    - Under SUBCENT_FEES=False, both card and guard see 1c ($0.01) fee -> +1.85% -> blocked.
+        with db.get_conn() as conn:
+            for side_val, ticker in (
+                ("YES", "KXNFLGAME-26DEC13NYGSEA-SEA"),
+                ("NO", "KXNFLGAME-26DEC13NYGSEA-NYG"),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        kalshi_ticker, side, sport, market_type, matchup, commence_time, team,
+                        kalshi_ask, fair_prob, est_fee, net_edge, book_source, volume,
+                        fractional_enabled, status, updated_at
+                    ) VALUES (?, ?, 'NFL', 'ML', 'New York Giants @ Seattle Seahawks', ?, 'Team',
+                              0.72, 0.7385, 0.0139, 0.0046, 'consensus (betmgm, draftkings, fanduel)', 1000,
+                              0, 'open', ?)
+                    """,
+                    (ticker, side_val, future, now),
+                )
+
+        db.PAPER_STARTING_CASH = Decimal("40.00")
+        kalshi.TRADING_MODE = "paper"
+        kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("10.00")
+        kalshi.MAX_ORDER_DOLLARS = Decimal("5.00")
+        kalshi.KELLY_FRACTION = 0.25
+
+        with (
+            patch.object(kalshi, "ALLOW_FRACTIONAL_CONTRACTS", True),
+            patch.object(kalshi, "SUBCENT_FEES", True),
+        ):
+            formatted = _format_edges(db.get_open_edges(), sort_by="edge")
+            self.assertEqual(len(formatted), 2)
+            for item in formatted:
+                self.assertIs(item["fractional_enabled"], False)
+                self.assertEqual(item["maker_kelly_contracts"], "1")
+                self.assertEqual(item["maker_kelly_stake"], "0.71")
+                self.assertAlmostEqual(item["maker_fee"], 0.0037, places=4)
+                self.assertAlmostEqual(item["maker_net_edge"], 0.0248, places=4)
+
+            with patch.object(
+                kalshi.kalshi_client,
+                "get_live_market_quote",
+                return_value={
+                    "bid": 0.71,
+                    "ask": 0.72,
+                    "no_bid": 0.28,
+                    "no_ask": 0.29,
+                    "fractional_enabled": False,
+                },
+            ):
+                frac_blocked = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KXNFLGAME-26DEC13NYGSEA-SEA",
+                    max_cost=Decimal("0.71"),
+                    strategy_name="maker_1c_2pct",
+                    side="YES",
+                    contracts=Decimal("0.50"),
+                )
+                self.assertFalse(frac_blocked["ok"])
+                self.assertIn("Fractional contracts not enabled", frac_blocked["error"])
+
+                yes_ok = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KXNFLGAME-26DEC13NYGSEA-SEA",
+                    max_cost=Decimal("0.71"),
+                    strategy_name="maker_1c_2pct",
+                    side="YES",
+                )
+                self.assertTrue(yes_ok["ok"], yes_ok)
+                self.assertEqual(yes_ok["contracts"], 1)
+                self.assertEqual(yes_ok["price"], "0.71")
+                self.assertEqual(yes_ok["fee"], "0.0037")
+
+            with patch.object(
+                kalshi.kalshi_client,
+                "get_live_market_quote",
+                return_value={
+                    "bid": 0.28,
+                    "ask": 0.29,
+                    "no_bid": 0.71,
+                    "no_ask": 0.72,
+                    "fractional_enabled": False,
+                },
+            ):
+                no_ok = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KXNFLGAME-26DEC13NYGSEA-NYG",
+                    max_cost=Decimal("0.71"),
+                    strategy_name="maker_1c_2pct",
+                    side="NO",
+                )
+                self.assertTrue(no_ok["ok"], no_ok)
+                self.assertEqual(no_ok["contracts"], 1)
+                self.assertEqual(no_ok["price"], "0.71")
+                self.assertEqual(no_ok["fee"], "0.0037")
+
+        # Clear placed paper orders, re-open SEA YES, and check SUBCENT_FEES=False parity
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM paper_orders")
+        db.set_edge_status("KXNFLGAME-26DEC13NYGSEA-SEA", "open", side="YES")
+        with (
+            patch.object(kalshi, "ALLOW_FRACTIONAL_CONTRACTS", True),
+            patch.object(kalshi, "SUBCENT_FEES", False),
+        ):
+            whole_items = _format_edges(db.get_open_edges(), sort_by="edge")
+            sea_item = next(
+                x for x in whole_items if x["kalshi_ticker"] == "KXNFLGAME-26DEC13NYGSEA-SEA"
+            )
+            self.assertEqual(sea_item["maker_kelly_contracts"], "1")
+            self.assertAlmostEqual(sea_item["maker_fee"], 0.01, places=4)
+            self.assertAlmostEqual(sea_item["maker_net_edge"], 0.0185, places=4)
+
+            with patch.object(
+                kalshi.kalshi_client,
+                "get_live_market_quote",
+                return_value={
+                    "bid": 0.71,
+                    "ask": 0.72,
+                    "no_bid": 0.28,
+                    "no_ask": 0.29,
+                    "fractional_enabled": False,
+                },
+            ):
+                blocked = kalshi.kalshi_client.place_guarded_order(
+                    ticker="KXNFLGAME-26DEC13NYGSEA-SEA",
+                    max_cost=Decimal("0.71"),
+                    strategy_name="maker_1c_2pct",
+                    side="YES",
+                )
+                self.assertFalse(blocked["ok"])
+                self.assertIn("+1.85%", blocked["error"])
+
+        # 2. Prod fill parity on whole-contract sports markets & centicent shard transfer
+        for price_str, qty, expected_fee in (
+            ("0.28", 1, Decimal("0.0036")),
+            ("0.47", 1, Decimal("0.0044")),
+            ("0.39", 5, Decimal("0.0209")),
+            ("0.62", 5, Decimal("0.0207")),
+        ):
+            self.assertEqual(
+                strategy.exact_kalshi_fee_dollars(
+                    Decimal(price_str), qty, 0.0175, subcent=True
+                ),
+                expected_fee,
+            )
+
+        with (
+            patch.object(kalshi.kalshi_client, "get_market_exchange_index", return_value=1),
+            patch.object(kalshi.kalshi_client, "_get_shard_cash_cents", return_value=71),
+            patch.object(kalshi.kalshi_client, "transfer_to_shard") as mock_transfer,
+        ):
+            kalshi.kalshi_client._ensure_shard_funded(
+                "KXNFLGAME-26DEC13NYGSEA-SEA", Decimal("0.7137")
+            )
+            mock_transfer.assert_called_once_with(1, Decimal("0.0037"))

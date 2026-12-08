@@ -26,6 +26,8 @@ class Phase2Tests(unittest.TestCase):
         self._orig_max_daily = kalshi.MAX_DAILY_SPEND_DOLLARS
         self._orig_min_reserve = kalshi.MIN_CASH_RESERVE_DOLLARS
         self._orig_prevent_dup = kalshi.PREVENT_DUPLICATE_TICKER
+        self._orig_subcent_k = kalshi.SUBCENT_FEES
+        self._orig_subcent_s = scanner.SUBCENT_FEES
         self._orig_configured = kalshi.kalshi_client.configured
         self._orig_odds_key = scanner.ODDS_API_KEY
         self._orig_daily_cap = quota.DAILY_MAX_CREDITS
@@ -35,6 +37,8 @@ class Phase2Tests(unittest.TestCase):
         db.PAPER_STARTING_CASH = Decimal("30.00")
         db.init_db()
         kalshi.TRADING_MODE = "paper"
+        kalshi.SUBCENT_FEES = True
+        scanner.SUBCENT_FEES = True
         kalshi.kalshi_client.invalidate_balance_cache()
         kalshi.kalshi_client._shard_cache.clear()
         scanner.ODDS_API_KEY = "test-odds-key"
@@ -50,6 +54,8 @@ class Phase2Tests(unittest.TestCase):
         kalshi.MAX_DAILY_SPEND_DOLLARS = self._orig_max_daily
         kalshi.MIN_CASH_RESERVE_DOLLARS = self._orig_min_reserve
         kalshi.PREVENT_DUPLICATE_TICKER = self._orig_prevent_dup
+        kalshi.SUBCENT_FEES = self._orig_subcent_k
+        scanner.SUBCENT_FEES = self._orig_subcent_s
         kalshi.kalshi_client.configured = self._orig_configured
         scanner.ODDS_API_KEY = self._orig_odds_key
         quota.DAILY_MAX_CREDITS = self._orig_daily_cap
@@ -344,8 +350,11 @@ class Phase2Tests(unittest.TestCase):
         prop_fav = (1 / 1.25) / ((1 / 1.25) + (1 / 4.00))
         self.assertGreater(p_fav, prop_fav)
 
-        # 10 contracts @ 0.50 on $5 stake -> $0.18 total fee -> $0.018/contract
-        self.assertAlmostEqual(scanner.kalshi_taker_fee(0.50), 0.018, places=6)
+        # Sub-cent taker fee @ 0.50 -> 0.07 * 0.50 * 0.50 = $0.0175/contract
+        self.assertAlmostEqual(scanner.kalshi_taker_fee(0.50), 0.0175, places=6)
+        # Whole-cent mode: 10 contracts @ 0.50 on $5 stake -> $0.18 total fee -> $0.018/contract
+        with patch.object(scanner, "SUBCENT_FEES", False):
+            self.assertAlmostEqual(scanner.kalshi_taker_fee(0.50), 0.018, places=6)
 
     def test_two_sided_scanning_db_migration_and_stale_expiry(self) -> None:
         # Migrate legacy edges table (without `side`) -> composite PK (kalshi_ticker, side)
@@ -516,7 +525,7 @@ class Phase2Tests(unittest.TestCase):
                 (future, datetime.now(UTC).isoformat()),
             )
 
-        # Taker NO: no_ask = 0.50 -> YES-book ask at 0.5000, shard funded with 5.18
+        # Taker NO: no_ask = 0.50 -> YES-book ask at 0.5000, shard funded with 5.1750
         with (
             patch.object(
                 client,
@@ -555,7 +564,7 @@ class Phase2Tests(unittest.TestCase):
             _, payload, req_dollars = mock_post.call_args[0]
             self.assertEqual(payload["side"], "ask")
             self.assertEqual(payload["price"], "0.5000")
-            self.assertEqual(req_dollars, Decimal("5.18"))
+            self.assertEqual(req_dollars, Decimal("5.1750"))
             row = db.get_order_by_kalshi_id("NO-ORD-1")
             self.assertEqual(row["side"], "no")
 

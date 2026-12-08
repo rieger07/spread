@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any
 from urllib.parse import urlparse
 
@@ -328,8 +328,9 @@ class KalshiClient:
         current_dollars = (Decimal(current_cents) / Decimal(100)).quantize(
             Decimal("0.01")
         )
-        shortfall = (required_dollars - current_dollars).quantize(Decimal("0.01"))
-        if shortfall > Decimal("0.00"):
+        raw_shortfall = required_dollars - current_dollars
+        if raw_shortfall > Decimal("0"):
+            shortfall = raw_shortfall.quantize(Decimal("0.0001"), rounding=ROUND_UP)
             self.transfer_to_shard(shard_idx, shortfall)
 
     def _post_order_with_shard_retry(
@@ -811,9 +812,7 @@ class KalshiClient:
             side_bid = float(yes_bid) if yes_bid is not None else None
             side_ask = float(yes_ask) if yes_ask is not None else None
 
-        use_subcent = bool(SUBCENT_FEES) and bool(ALLOW_FRACTIONAL_CONTRACTS) and bool(
-            is_fractional or qty_dec != qty_dec.to_integral_value()
-        )
+        use_subcent = bool(SUBCENT_FEES)
         scalp = compute_scalp_target(
             entry_price,
             qty_dec,
@@ -1102,7 +1101,6 @@ class KalshiClient:
                 "error": "Contracts must be at least 0.01 (max 2 decimals)",
             }
 
-        is_frac_qty = qty_quant != qty_quant.to_integral_value()
         if post_only:
             try:
                 live_quote = (
@@ -1135,15 +1133,8 @@ class KalshiClient:
                             f"{norm_side} bid ${live_bid}; raise exit price above ${live_bid}"
                         ),
                     }
-            snap_frac = bool(live_quote.get("fractional_enabled"))
-        else:
-            snap_frac = bool(db.get_kalshi_quote(ticker).get("fractional_enabled"))
 
-        use_subcent = (
-            bool(SUBCENT_FEES)
-            and bool(ALLOW_FRACTIONAL_CONTRACTS)
-            and (snap_frac or is_frac_qty)
-        )
+        use_subcent = bool(SUBCENT_FEES)
         fee_coeff = (
             KALSHI_SPORTS_MAKER_FEE_COEFF if post_only else KALSHI_TAKER_FEE_COEFF
         )
@@ -1588,11 +1579,8 @@ class KalshiClient:
                 "error": f"Amended buy order ${cost} exceeds ${MAX_ORDER_DOLLARS} cap",
             }
 
-        snap_frac = bool(db.get_kalshi_quote(ticker).get("fractional_enabled"))
         is_frac_qty = contracts_quant != contracts_quant.to_integral_value()
-        use_subcent = bool(SUBCENT_FEES) and bool(ALLOW_FRACTIONAL_CONTRACTS) and (
-            is_frac_qty or snap_frac
-        )
+        use_subcent = bool(SUBCENT_FEES)
         contracts_out: int | float = (
             int(contracts_quant) if not is_frac_qty else float(contracts_quant)
         )
@@ -1968,11 +1956,7 @@ class KalshiClient:
                 if 0.0 < bid_val < 1.0:
                     side_ask = round(1.0 - bid_val, 4)
 
-        is_frac = bool(ALLOW_FRACTIONAL_CONTRACTS) and (
-            bool(quote.get("fractional_enabled"))
-            or qty != qty.to_integral_value()
-        )
-        use_subcent = bool(SUBCENT_FEES) and is_frac
+        use_subcent = bool(SUBCENT_FEES)
         entry_fee_override = Decimal(str(row["fee_dollars"] or "0.00"))
         is_maker_entry = str(row["order_style"] or "maker").lower() == "maker"
         entry_coeff = (
@@ -2156,7 +2140,7 @@ class KalshiClient:
             is_fractional = bool(ALLOW_FRACTIONAL_CONTRACTS) and bool(
                 live_quote.get("fractional_enabled")
             )
-            use_subcent = bool(SUBCENT_FEES) and is_fractional
+            use_subcent = bool(SUBCENT_FEES)
 
             if contracts_req is not None:
                 if (
@@ -2456,14 +2440,12 @@ class KalshiClient:
             label = str(pair["leg1_label"])
             other_ask = float(pair["leg2_ask"])
             other_maker_price = float(pair["leg2_maker_price"])
-            other_fractional = bool(pair["leg2_fractional"])
         else:
             ticker = leg2_ticker
             side = str(pair["leg2_side"]).upper()
             label = str(pair["leg2_label"])
             other_ask = float(pair["leg1_ask"])
             other_maker_price = float(pair["leg1_maker_price"])
-            other_fractional = bool(pair["leg1_fractional"])
 
         if max_cost is None and contracts is None:
             return {
@@ -2479,11 +2461,7 @@ class KalshiClient:
         strat = STRATEGIES.get(strategy_name, STRATEGIES["maker_1c_2pct"])
         is_maker = strat.prefer_maker
         other_price = Decimal(f"{float(other_maker_price if is_maker else other_ask):.2f}")
-        other_subcent = (
-            bool(SUBCENT_FEES)
-            and bool(ALLOW_FRACTIONAL_CONTRACTS)
-            and bool(other_fractional)
-        )
+        other_subcent = bool(SUBCENT_FEES)
         fee_coeff = strat.maker_fee_rate if is_maker else strat.taker_fee_coeff
         ref_qty = (
             Decimal(str(contracts))
@@ -2669,7 +2647,7 @@ class KalshiClient:
             if cost < Decimal("0.01"):
                 return {"ok": False, "error": "MM quote cost < $0.01"}
 
-            use_subcent = bool(SUBCENT_FEES) and eff_allow_frac
+            use_subcent = bool(SUBCENT_FEES)
             fee_total = exact_kalshi_fee_dollars(
                 price,
                 contracts_dec,

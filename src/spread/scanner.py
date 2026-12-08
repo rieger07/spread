@@ -444,7 +444,10 @@ def devig_two_way(dec_a: float, dec_b: float) -> tuple[float, float]:
 
 def kalshi_taker_fee(price: float) -> float:
     return kalshi_fee_per_contract(
-        price, reference_stake=MAX_ORDER_DOLLARS, coeff=0.07
+        price,
+        reference_stake=MAX_ORDER_DOLLARS,
+        coeff=0.07,
+        subcent=bool(SUBCENT_FEES),
     )
 
 
@@ -454,11 +457,7 @@ def kalshi_maker_quote(
     """Return Maker (-1c) post-only price and effective per-contract fee."""
     maker_strat = STRATEGIES["maker_1c_2pct"]
     maker_price = max(0.01, round(ask - float(maker_strat.maker_price_offset), 2))
-    use_subcent = (
-        bool(SUBCENT_FEES)
-        and bool(ALLOW_FRACTIONAL_CONTRACTS)
-        and bool(fractional_enabled)
-    )
+    use_subcent = bool(SUBCENT_FEES)
     maker_fee = kalshi_fee_per_contract(
         maker_price,
         reference_stake=MAX_ORDER_DOLLARS,

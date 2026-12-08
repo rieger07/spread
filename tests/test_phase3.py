@@ -25,6 +25,8 @@ class Phase3Tests(unittest.TestCase):
         self._orig_max_daily = kalshi.MAX_DAILY_SPEND_DOLLARS
         self._orig_min_reserve = kalshi.MIN_CASH_RESERVE_DOLLARS
         self._orig_prevent_dup = kalshi.PREVENT_DUPLICATE_TICKER
+        self._orig_subcent_k = kalshi.SUBCENT_FEES
+        self._orig_subcent_s = scanner.SUBCENT_FEES
         self._orig_configured = kalshi.kalshi_client.configured
 
         db.DB_PATH = self.db_path
@@ -35,6 +37,8 @@ class Phase3Tests(unittest.TestCase):
         kalshi.MAX_DAILY_SPEND_DOLLARS = Decimal("15.00")
         kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("10.00")
         kalshi.PREVENT_DUPLICATE_TICKER = True
+        kalshi.SUBCENT_FEES = True
+        scanner.SUBCENT_FEES = True
         kalshi.kalshi_client.invalidate_balance_cache()
         kalshi.kalshi_client._shard_cache.clear()
         security.login_rate_limiter._attempts.clear()
@@ -47,6 +51,8 @@ class Phase3Tests(unittest.TestCase):
         kalshi.MAX_DAILY_SPEND_DOLLARS = self._orig_max_daily
         kalshi.MIN_CASH_RESERVE_DOLLARS = self._orig_min_reserve
         kalshi.PREVENT_DUPLICATE_TICKER = self._orig_prevent_dup
+        kalshi.SUBCENT_FEES = self._orig_subcent_k
+        scanner.SUBCENT_FEES = self._orig_subcent_s
         kalshi.kalshi_client.configured = self._orig_configured
         security.login_rate_limiter._attempts.clear()
         self.tmpdir.cleanup()
@@ -102,13 +108,13 @@ class Phase3Tests(unittest.TestCase):
 
         self.assertTrue(taker_res["ok"])
         self.assertEqual(taker_res["status"], "filled")
-        self.assertEqual(taker_res["fee"], "0.18")
+        self.assertEqual(taker_res["fee"], "0.175")
         self.assertTrue(maker_res["ok"])
         self.assertEqual(maker_res["status"], "resting")
-        self.assertEqual(maker_res["fee"], "0.05")
+        self.assertEqual(maker_res["fee"], "0.0438")
 
-        # Cash = 30.00 - (5.00 + 0.18 taker) - (4.90 + 0.05 maker resting) = 19.87
-        self.assertEqual(db.get_paper_cash(), Decimal("19.87"))
+        # Cash = 30.00 - (5.00 + 0.175 taker) - (4.90 + 0.0438 maker resting) = 19.8812 -> 19.88
+        self.assertEqual(db.get_paper_cash(), Decimal("19.88"))
 
         # Update live snapshot bid to 0.60 -> portfolio value of filled taker (10x) = $6.00
         db.upsert_kalshi_snapshot(
@@ -119,7 +125,7 @@ class Phase3Tests(unittest.TestCase):
             updated_at=datetime.now(UTC).isoformat(),
         )
         bal = kalshi.kalshi_client.get_balance()
-        self.assertEqual(bal["cash"], "19.87")
+        self.assertEqual(bal["cash"], "19.88")
         self.assertEqual(bal["portfolio"], "6.00")
 
     def test_paper_live_quote_maker_fill_yes_and_no(self) -> None:
@@ -548,7 +554,7 @@ class Phase3Tests(unittest.TestCase):
                 self.assertEqual(item1["ask"], "0.50")
                 self.assertEqual(item1["fair_pct"], "62.0%")
                 self.assertEqual(item1["maker_price"], "0.49")
-                self.assertEqual(item1["maker_edge"], "+12.5")
+                self.assertEqual(item1["maker_edge"], "+12.6")
                 self.assertTrue(item1["maker_kelly_label"].startswith("$"))
                 self.assertTrue(bool(item1["taker_kelly_label"]))
 

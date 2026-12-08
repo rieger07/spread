@@ -318,7 +318,7 @@ class Phase7ScalpTests(unittest.TestCase):
             )
             self.assertTrue(ok_yes["ok"])
             self.assertEqual(ok_yes["status"], "resting")
-            self.assertEqual(ok_yes["fee"], "0.02")
+            self.assertEqual(ok_yes["fee"], "0.0172")
 
             ok_no = kalshi.kalshi_client.close_position(
                 "KX-SCALP-NO", "NO", 5, 0.50, post_only=True
@@ -387,7 +387,7 @@ class Phase7ScalpTests(unittest.TestCase):
             paper.try_fill_resting_paper_orders_for_quote("KX-SCALP-NO", 0.48, 0.50), 1
         )
 
-        # Check partial split YES: 5 kept filled (fee 0.03), 5 closed (fee 0.02, exit_fee 0.03) -> pnl 0.35
+        # Check partial split YES: 5 kept filled (fee 0.03), 5 closed (fee 0.02, exit_fee 0.0216) -> pnl 0.36
         kept_yes = db.get_paper_order(buy_yes)
         assert kept_yes is not None
         self.assertEqual(kept_yes["status"], "filled")
@@ -400,21 +400,21 @@ class Phase7ScalpTests(unittest.TestCase):
             if r["kalshi_ticker"] == "KX-SCALP-YES"
         ][0]
         self.assertEqual(closed_yes["exit_price_dollars"], "0.56")
-        self.assertEqual(closed_yes["exit_fee_dollars"], "0.03")
-        # 5 * 0.56 = 2.80 - cost 2.40 - entry_fee 0.02 - exit_fee 0.03 = 0.35
-        self.assertEqual(closed_yes["settled_pnl_dollars"], "0.35")
+        self.assertEqual(closed_yes["exit_fee_dollars"], "0.0216")
+        # 5 * 0.56 = 2.80 - cost 2.40 - entry_fee 0.02 - exit_fee 0.0216 = 0.3584 -> 0.36
+        self.assertEqual(closed_yes["settled_pnl_dollars"], "0.36")
 
-        # Check NO filled sell: 5 * 0.50 = 2.50 - 2.05 - 0.03 - 0.03 = 0.39
+        # Check NO filled sell: 5 * 0.50 = 2.50 - 2.05 - 0.03 - 0.0219 = 0.3981 -> 0.40
         closed_no = db.get_paper_order(buy_no)
         assert closed_no is not None
         self.assertEqual(closed_no["status"], "closed")
-        self.assertEqual(closed_no["settled_pnl_dollars"], "0.39")
+        self.assertEqual(closed_no["settled_pnl_dollars"], "0.40")
         sell_no_db = db.get_paper_order(int(sell_no_row["id"]))
         assert sell_no_db is not None
         self.assertEqual(sell_no_db["status"], "executed")
 
-        # Cash = 100.00 - locked(2.40 + 0.03) + 0.35 + 0.39 = 98.31
-        self.assertEqual(db.get_paper_cash(), Decimal("98.31"))
+        # Cash = 100.00 - locked(2.40 + 0.03) + 0.36 + 0.40 = 98.33
+        self.assertEqual(db.get_paper_cash(), Decimal("98.33"))
 
         # Place another resting YES sell (for remaining 5), cancel it, ensure edge stays 'placed'
         with patch.object(
@@ -978,13 +978,13 @@ class Phase7ScalpTests(unittest.TestCase):
                 self.assertEqual(pos_resp.status_code, 200)
                 self.assertIn("List Maker Exit (+9¢)", pos_resp.text)
                 self.assertIn("Maker Scalp", pos_resp.text)
-                self.assertIn("Net $+0.80", pos_resp.text)
+                self.assertIn("Net $+0.81", pos_resp.text)
 
                 live_resp = client.get("/positions/live")
                 self.assertEqual(live_resp.status_code, 200)
                 live_pos = live_resp.json()["positions"]["KX-UI-SCALP:YES"]
                 self.assertEqual(live_pos["scalp_price"], "0.57")
-                self.assertEqual(live_pos["scalp_net_profit"], "+0.80")
+                self.assertEqual(live_pos["scalp_net_profit"], "+0.81")
 
                 close_resp = client.post(
                     "/positions/KX-UI-SCALP/close",

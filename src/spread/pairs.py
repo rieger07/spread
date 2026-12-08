@@ -452,8 +452,8 @@ def _build_pair_opportunity(
 
     eff_leg1_frac = bool(allow_fractional and leg1_fractional)
     eff_leg2_frac = bool(allow_fractional and leg2_fractional)
-    leg1_subcent = bool(subcent_fees and eff_leg1_frac)
-    leg2_subcent = bool(subcent_fees and eff_leg2_frac)
+    leg1_subcent = bool(subcent_fees)
+    leg2_subcent = bool(subcent_fees)
 
     maker_coeff = STRATEGIES["maker_1c_2pct"].maker_fee_rate
     taker_coeff = STRATEGIES["taker_3pct"].taker_fee_coeff
@@ -589,8 +589,8 @@ def _compute_mirror_savings_note(
     """Compare equivalent Team A YES vs Team B NO (and vice versa) after fees."""
     taker_coeff = STRATEGIES["taker_3pct"].taker_fee_coeff
     maker_coeff = STRATEGIES["maker_1c_2pct"].maker_fee_rate
-    sub1 = bool(subcent_fees and allow_fractional and m1.get("fractional_trading_enabled"))
-    sub2 = bool(subcent_fees and allow_fractional and m2.get("fractional_trading_enabled"))
+    sub1 = bool(subcent_fees)
+    sub2 = bool(subcent_fees)
 
     notes: list[str] = []
     comparisons = [
