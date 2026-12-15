@@ -1,5 +1,6 @@
 <form id="settings-form" hx-post="/settings" hx-target="#settings-modal-body" hx-swap="innerHTML" class="space-y-3">
     <input type="hidden" name="watcher_gate_present" value="1" />
+    <input type="hidden" name="auto_trade_present" value="1" />
     <div class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
         <div>
             <h3 class="text-sm font-semibold">App Settings</h3>
@@ -87,6 +88,81 @@
         </div>
     </div>
 
+    <div class="space-y-2 border-t border-zinc-800 pt-2">
+        <label class="flex items-center justify-between gap-2 bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-2 {{ 'cursor-pointer' if auto_trade.paper_mode else 'opacity-60 cursor-not-allowed' }}">
+            <div>
+                <div class="text-xs font-medium text-zinc-200">
+                    Paper Auto-Trade
+                    <span class="ml-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-800">PAPER ONLY</span>
+                </div>
+                <div class="text-[10px] font-mono text-zinc-400">
+                    {% if auto_trade.paper_mode %}
+                    Auto-places guarded paper orders on Watcher + live WS spikes ({{ auto_trade.daily_trades_used }}/{{ auto_trade.max_daily_trades if auto_trade.max_daily_trades > 0 else '∞' }} today)
+                    {% else %}
+                    Disabled in PROD mode. Switch TRADING_MODE=paper to enable.
+                    {% endif %}
+                </div>
+            </div>
+            <input type="checkbox" name="auto_trade_enabled" value="true"
+                {{ 'checked' if auto_trade_enabled and auto_trade.paper_mode else '' }}
+                {{ 'disabled' if not auto_trade.paper_mode else '' }}
+                class="accent-amber-500 rounded" />
+        </label>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Min Net Edge (%)</span>
+                <input type="number" step="0.5" min="0.5" max="99" name="auto_trade_min_edge_pct"
+                    value="{{ auto_trade_min_edge_pct }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Style</span>
+                <select name="auto_trade_style"
+                    class="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 font-mono text-[11px] text-zinc-100">
+                    <option value="taker" {{ 'selected' if auto_trade_style == 'taker' else '' }}>Taker</option>
+                    <option value="maker" {{ 'selected' if auto_trade_style == 'maker' else '' }}>Maker (-1¢)</option>
+                </select>
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Sizing</span>
+                <select name="auto_trade_sizing"
+                    class="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 font-mono text-[11px] text-zinc-100">
+                    <option value="kelly" {{ 'selected' if auto_trade_sizing == 'kelly' else '' }}>Kelly</option>
+                    <option value="fixed" {{ 'selected' if auto_trade_sizing == 'fixed' else '' }}>Fixed ($)</option>
+                </select>
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Fixed Stake ($)</span>
+                <input type="number" step="0.5" min="0.5" max="1000" name="auto_trade_fixed_stake"
+                    value="{{ auto_trade_fixed_stake }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">Max Lockup (h)</span>
+                <input type="number" step="1" min="0" max="720" name="auto_trade_max_lockup_hours"
+                    value="{{ auto_trade_max_lockup_hours }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <span class="text-zinc-300 text-[11px]">WS Fair Age (m)</span>
+                <input type="number" step="5" min="1" max="1440" name="auto_trade_max_fair_age_mins"
+                    value="{{ auto_trade_max_fair_age_mins }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+            <label class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 col-span-2">
+                <span class="text-zinc-300 text-[11px]">Max Auto-Trades / Day (0 = unlimited)</span>
+                <input type="number" step="1" min="0" max="500" name="auto_trade_max_daily_trades"
+                    value="{{ auto_trade_max_daily_trades }}"
+                    class="w-20 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 font-mono text-right" />
+            </label>
+        </div>
+        {% if auto_trade.last_summary %}
+        <div class="text-[10px] font-mono text-amber-300 bg-amber-950/70 border border-amber-800/70 rounded-lg px-2.5 py-1.5">
+            Last: {{ auto_trade.last_summary }}
+        </div>
+        {% endif %}
+    </div>
+
     <div class="text-[10px] font-mono text-zinc-400 bg-zinc-950/60 border border-zinc-800 rounded-lg p-2.5 leading-relaxed">
         All database timestamps, daily spend caps, Odds API daily credit quotas, and server logs run strictly in <strong class="text-zinc-200">UTC</strong>.
         Display timezone formats UI game/order dates and evaluates Alert Quiet Hours.
@@ -113,5 +189,10 @@
 {% if oob_watcher_toggle %}
 {% with oob=true %}
 {% include "partials/watcher_toggle.html" %}
+{% endwith %}
+{% endif %}
+{% if oob_auto_trade_toggle %}
+{% with oob=true %}
+{% include "partials/auto_trade_toggle.html" %}
 {% endwith %}
 {% endif %}

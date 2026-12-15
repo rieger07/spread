@@ -207,6 +207,14 @@ class Settings:
     watcher_window_gate_enabled: bool
     watcher_pre_tip_max_hours: float
     watcher_pre_tip_min_mins: int
+    auto_trade_enabled: bool
+    auto_trade_min_edge: float
+    auto_trade_style: str
+    auto_trade_sizing: str
+    auto_trade_fixed_stake: Decimal
+    auto_trade_max_lockup_hours: float
+    auto_trade_max_fair_age_mins: int
+    auto_trade_max_daily_trades: int
     paper_poll_seconds: int
 
     host: str
@@ -494,6 +502,54 @@ def load_settings(
         raise ValueError(
             "SPREAD_WATCHER_PRE_TIP_MIN_MINS must be less than SPREAD_WATCHER_PRE_TIP_MAX_HOURS * 60"
         )
+    auto_trade_enabled = _parse_bool(source.get("SPREAD_AUTO_TRADE_ENABLED"), False)
+    auto_trade_min_edge = _parse_float(
+        source.get("SPREAD_AUTO_TRADE_MIN_EDGE"),
+        "SPREAD_AUTO_TRADE_MIN_EDGE",
+        0.04,
+        strictly_positive=True,
+        max_value=0.99,
+    )
+    auto_trade_style = (
+        (source.get("SPREAD_AUTO_TRADE_STYLE") or "taker").strip().lower()
+    )
+    if auto_trade_style not in ("taker", "maker"):
+        raise ValueError(
+            f"Unsupported SPREAD_AUTO_TRADE_STYLE: {auto_trade_style!r}; expected 'taker' or 'maker'"
+        )
+    auto_trade_sizing = (
+        (source.get("SPREAD_AUTO_TRADE_SIZING") or "kelly").strip().lower()
+    )
+    if auto_trade_sizing not in ("kelly", "fixed"):
+        raise ValueError(
+            f"Unsupported SPREAD_AUTO_TRADE_SIZING: {auto_trade_sizing!r}; expected 'kelly' or 'fixed'"
+        )
+    auto_trade_fixed_stake = _parse_decimal(
+        source.get("SPREAD_AUTO_TRADE_FIXED_STAKE"),
+        "SPREAD_AUTO_TRADE_FIXED_STAKE",
+        "2.00",
+        strictly_positive=True,
+    )
+    auto_trade_max_lockup_hours = _parse_float(
+        source.get("SPREAD_AUTO_TRADE_MAX_LOCKUP_HOURS"),
+        "SPREAD_AUTO_TRADE_MAX_LOCKUP_HOURS",
+        48.0,
+        min_value=0.0,
+    )
+    auto_trade_max_fair_age_mins = _parse_int(
+        source.get("SPREAD_AUTO_TRADE_MAX_FAIR_AGE_MINS"),
+        "SPREAD_AUTO_TRADE_MAX_FAIR_AGE_MINS",
+        30,
+        min_value=1,
+        max_value=1440,
+    )
+    auto_trade_max_daily_trades = _parse_int(
+        source.get("SPREAD_AUTO_TRADE_MAX_DAILY_TRADES"),
+        "SPREAD_AUTO_TRADE_MAX_DAILY_TRADES",
+        10,
+        min_value=0,
+        max_value=500,
+    )
     paper_poll_seconds = max(
         15,
         _parse_int(
@@ -854,6 +910,14 @@ def load_settings(
         watcher_window_gate_enabled=watcher_window_gate_enabled,
         watcher_pre_tip_max_hours=watcher_pre_tip_max_hours,
         watcher_pre_tip_min_mins=watcher_pre_tip_min_mins,
+        auto_trade_enabled=auto_trade_enabled,
+        auto_trade_min_edge=auto_trade_min_edge,
+        auto_trade_style=auto_trade_style,
+        auto_trade_sizing=auto_trade_sizing,
+        auto_trade_fixed_stake=auto_trade_fixed_stake,
+        auto_trade_max_lockup_hours=auto_trade_max_lockup_hours,
+        auto_trade_max_fair_age_mins=auto_trade_max_fair_age_mins,
+        auto_trade_max_daily_trades=auto_trade_max_daily_trades,
         paper_poll_seconds=paper_poll_seconds,
         host=host,
         port=port,

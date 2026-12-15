@@ -8,6 +8,7 @@ import httpx
 
 from spread import db, pairs, time_utils
 from spread.alerts import alert_manager
+from spread.autotrade import auto_trader
 from spread.config import settings
 from spread.quota import quota_manager
 from spread.scanner import (
@@ -194,20 +195,30 @@ class WatcherController:
             report.opportunities,
             scanned_sports=report.scanned_sports,
         )
+        auto_placed = 0
         if report.opportunities:
             try:
                 alert_manager.notify_edges(report.opportunities)
             except Exception as exc:
                 logger.warning("Watcher alert dispatch failed: %s", exc)
+            try:
+                auto_res = auto_trader.evaluate_watcher_edges(
+                    report.opportunities, now=ref_now
+                )
+                auto_placed = len(auto_res.get("placed") or [])
+            except Exception as exc:
+                logger.warning("Watcher auto-trade evaluation failed: %s", exc)
         self.last_summary = (
             f"Scanned {len(report.scanned_sports)} sport(s), "
             f"+{len(report.opportunities)} edges, -{expired} expired ({report.credits_used} cr)"
+            + (f", {auto_placed} auto" if auto_placed else "")
         )
         return {
             "triggered": triggered,
             "credits_used": report.credits_used,
             "edges": len(report.opportunities),
             "expired": expired,
+            "auto_trades": auto_placed,
             "window_gated": False,
         }
 

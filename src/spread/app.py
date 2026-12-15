@@ -4,7 +4,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,11 @@ from fastapi.templating import Jinja2Templates
 import spread.kalshi as kalshi_mod
 from spread import analytics, db, options, pairs, paper, schedule, scores, time_utils
 from spread.alerts import ALERT_CATEGORIES, alert_manager
+from spread.autotrade import (
+    VALID_AUTO_TRADE_SIZINGS,
+    VALID_AUTO_TRADE_STYLES,
+    auto_trader,
+)
 from spread.config import configure_logging, settings
 from spread.kalshi import (
     build_kalshi_market_url,
@@ -1361,6 +1366,7 @@ def dashboard(
             "mode": kalshi_mod.TRADING_MODE.upper(),
             "quota": quota_manager.status(),
             "watcher": watcher_controller.status(),
+            "auto_trade": auto_trader.status(),
             "alerts": alert_manager.status(),
             "all_sports": ALL_SPORTS,
             "all_markets": ALL_MARKETS,
@@ -1572,6 +1578,16 @@ def toggle_watcher(request: Request):
         request,
         "partials/watcher_toggle.html",
         {"watcher": watcher_controller.status()},
+    )
+
+
+@app.post("/auto-trade/toggle", response_class=HTMLResponse)
+def toggle_auto_trade(request: Request):
+    auto_trader.toggle()
+    return templates.TemplateResponse(
+        request,
+        "partials/auto_trade_toggle.html",
+        {"auto_trade": auto_trader.status(), "oob": False},
     )
 
 
@@ -2248,16 +2264,26 @@ def _settings_modal_context(
     save_ok: bool = True,
     oob_settings_badge: bool = False,
     oob_watcher_toggle: bool = False,
+    oob_auto_trade_toggle: bool = False,
     submitted_tz: str | None = None,
     submitted_custom: str = "",
     submitted_gate_enabled: bool | None = None,
     submitted_max_hours: str | None = None,
     submitted_min_mins: str | None = None,
+    submitted_auto_enabled: bool | None = None,
+    submitted_auto_min_edge_pct: str | None = None,
+    submitted_auto_style: str | None = None,
+    submitted_auto_sizing: str | None = None,
+    submitted_auto_fixed_stake: str | None = None,
+    submitted_auto_max_lockup: str | None = None,
+    submitted_auto_max_fair_age: str | None = None,
+    submitted_auto_max_daily: str | None = None,
 ) -> dict[str, Any]:
     active_tz = time_utils.get_display_timezone_name()
     selected_tz = submitted_tz if submitted_tz is not None else active_tz
     now_utc = datetime.now(UTC)
     gate_cfg = watcher_controller.get_window_gate_config()
+    auto_status = auto_trader.status(now=now_utc)
     return {
         **_settings_badge_context(active_tz),
         "selected_timezone": selected_tz,
@@ -2284,10 +2310,52 @@ def _settings_modal_context(
             else submitted_min_mins
         ),
         "watcher": watcher_controller.status(),
+        "auto_trade": auto_status,
+        "auto_trade_enabled": (
+            auto_status["enabled"]
+            if submitted_auto_enabled is None
+            else submitted_auto_enabled
+        ),
+        "auto_trade_min_edge_pct": (
+            f"{auto_status['min_edge_pct']:g}"
+            if submitted_auto_min_edge_pct is None
+            else submitted_auto_min_edge_pct
+        ),
+        "auto_trade_style": (
+            auto_status["style"]
+            if submitted_auto_style is None
+            else submitted_auto_style
+        ),
+        "auto_trade_sizing": (
+            auto_status["sizing"]
+            if submitted_auto_sizing is None
+            else submitted_auto_sizing
+        ),
+        "auto_trade_fixed_stake": (
+            auto_status["fixed_stake_str"]
+            if submitted_auto_fixed_stake is None
+            else submitted_auto_fixed_stake
+        ),
+        "auto_trade_max_lockup_hours": (
+            f"{auto_status['max_lockup_hours']:g}"
+            if submitted_auto_max_lockup is None
+            else submitted_auto_max_lockup
+        ),
+        "auto_trade_max_fair_age_mins": (
+            str(auto_status["max_fair_age_mins"])
+            if submitted_auto_max_fair_age is None
+            else submitted_auto_max_fair_age
+        ),
+        "auto_trade_max_daily_trades": (
+            str(auto_status["max_daily_trades"])
+            if submitted_auto_max_daily is None
+            else submitted_auto_max_daily
+        ),
         "save_flash": save_flash,
         "save_ok": save_ok,
         "oob_settings_badge": oob_settings_badge,
         "oob_watcher_toggle": oob_watcher_toggle,
+        "oob_auto_trade_toggle": oob_auto_trade_toggle,
     }
 
 
@@ -2330,6 +2398,62 @@ async def save_settings_modal(request: Request):
     sub_min_mins = (
         str(form.get("watcher_pre_tip_min_mins") or "").strip()
         if "watcher_pre_tip_min_mins" in form
+        else None
+    )
+
+    has_auto_fields = (
+        ("auto_trade_present" in form)
+        or ("auto_trade_enabled" in form)
+        or ("auto_trade_min_edge_pct" in form)
+        or ("auto_trade_style" in form)
+        or ("auto_trade_sizing" in form)
+        or ("auto_trade_fixed_stake" in form)
+        or ("auto_trade_max_lockup_hours" in form)
+        or ("auto_trade_max_fair_age_mins" in form)
+        or ("auto_trade_max_daily_trades" in form)
+    )
+    auto_cfg = auto_trader.get_config()
+    if "auto_trade_enabled" in form:
+        raw_auto_val = str(form.get("auto_trade_enabled") or "").strip().lower()
+        sub_auto_enabled: bool | None = raw_auto_val in ("1", "true", "yes", "on")
+    elif "auto_trade_present" in form:
+        sub_auto_enabled = False
+    else:
+        sub_auto_enabled = None
+
+    sub_auto_min_edge_pct = (
+        str(form.get("auto_trade_min_edge_pct") or "").strip()
+        if "auto_trade_min_edge_pct" in form
+        else None
+    )
+    sub_auto_style = (
+        str(form.get("auto_trade_style") or "").strip().lower()
+        if "auto_trade_style" in form
+        else None
+    )
+    sub_auto_sizing = (
+        str(form.get("auto_trade_sizing") or "").strip().lower()
+        if "auto_trade_sizing" in form
+        else None
+    )
+    sub_auto_fixed_stake = (
+        str(form.get("auto_trade_fixed_stake") or "").strip()
+        if "auto_trade_fixed_stake" in form
+        else None
+    )
+    sub_auto_max_lockup = (
+        str(form.get("auto_trade_max_lockup_hours") or "").strip()
+        if "auto_trade_max_lockup_hours" in form
+        else None
+    )
+    sub_auto_max_fair_age = (
+        str(form.get("auto_trade_max_fair_age_mins") or "").strip()
+        if "auto_trade_max_fair_age_mins" in form
+        else None
+    )
+    sub_auto_max_daily = (
+        str(form.get("auto_trade_max_daily_trades") or "").strip()
+        if "auto_trade_max_daily_trades" in form
         else None
     )
 
@@ -2379,6 +2503,95 @@ async def save_settings_modal(request: Request):
             updates["watcher_window_gate_enabled"] = "true" if eff_gate else "false"
             updates["watcher_pre_tip_max_hours"] = f"{max_h:g}"
             updates["watcher_pre_tip_min_mins"] = str(min_m)
+
+        if has_auto_fields:
+            eff_auto_enabled = (
+                bool(sub_auto_enabled)
+                if sub_auto_enabled is not None
+                else bool(auto_cfg["enabled"])
+            )
+            if eff_auto_enabled and kalshi_mod.TRADING_MODE != "paper":
+                raise ValueError("Paper Auto-Trade can only be enabled in PAPER mode")
+
+            edge_pct_str = (
+                sub_auto_min_edge_pct
+                if sub_auto_min_edge_pct is not None
+                else f"{auto_cfg['min_edge_pct']:g}"
+            )
+            try:
+                edge_pct = float(edge_pct_str)
+            except ValueError as exc:
+                raise ValueError("Auto-Trade Min Net Edge (%) must be a valid number") from exc
+            if not (0.5 <= edge_pct <= 99.0):
+                raise ValueError("Auto-Trade Min Net Edge (%) must be between 0.5 and 99")
+
+            eff_style = sub_auto_style if sub_auto_style is not None else str(auto_cfg["style"])
+            if eff_style not in VALID_AUTO_TRADE_STYLES:
+                raise ValueError("Auto-Trade Style must be 'taker' or 'maker'")
+
+            eff_sizing = (
+                sub_auto_sizing if sub_auto_sizing is not None else str(auto_cfg["sizing"])
+            )
+            if eff_sizing not in VALID_AUTO_TRADE_SIZINGS:
+                raise ValueError("Auto-Trade Sizing must be 'kelly' or 'fixed'")
+
+            stake_str = (
+                sub_auto_fixed_stake
+                if sub_auto_fixed_stake is not None
+                else str(auto_cfg["fixed_stake_str"])
+            )
+            try:
+                fixed_stake_dec = Decimal(stake_str).quantize(Decimal("0.01"))
+            except InvalidOperation as exc:
+                raise ValueError("Auto-Trade Fixed Stake ($) must be a valid number") from exc
+            if fixed_stake_dec < Decimal("0.50") or fixed_stake_dec > Decimal("1000.00"):
+                raise ValueError("Auto-Trade Fixed Stake ($) must be between 0.50 and 1000.00")
+
+            lockup_str = (
+                sub_auto_max_lockup
+                if sub_auto_max_lockup is not None
+                else f"{auto_cfg['max_lockup_hours']:g}"
+            )
+            try:
+                lockup_h = float(lockup_str)
+            except ValueError as exc:
+                raise ValueError("Auto-Trade Max Lockup (h) must be a valid number") from exc
+            if not (0.0 <= lockup_h <= 720.0):
+                raise ValueError("Auto-Trade Max Lockup (h) must be between 0 and 720")
+
+            fair_age_str = (
+                sub_auto_max_fair_age
+                if sub_auto_max_fair_age is not None
+                else str(auto_cfg["max_fair_age_mins"])
+            )
+            try:
+                fair_age_m = int(float(fair_age_str))
+            except ValueError as exc:
+                raise ValueError("Auto-Trade WS Fair Age (m) must be an integer") from exc
+            if not (1 <= fair_age_m <= 1440):
+                raise ValueError("Auto-Trade WS Fair Age (m) must be between 1 and 1440")
+
+            daily_str = (
+                sub_auto_max_daily
+                if sub_auto_max_daily is not None
+                else str(auto_cfg["max_daily_trades"])
+            )
+            try:
+                max_daily_n = int(float(daily_str))
+            except ValueError as exc:
+                raise ValueError("Max Auto-Trades / Day must be an integer") from exc
+            if not (0 <= max_daily_n <= 500):
+                raise ValueError("Max Auto-Trades / Day must be between 0 and 500")
+
+            if kalshi_mod.TRADING_MODE == "paper":
+                updates["auto_trade_enabled"] = "true" if eff_auto_enabled else "false"
+            updates["auto_trade_min_edge"] = f"{edge_pct / 100.0:.4f}"
+            updates["auto_trade_style"] = eff_style
+            updates["auto_trade_sizing"] = eff_sizing
+            updates["auto_trade_fixed_stake"] = f"{fixed_stake_dec:.2f}"
+            updates["auto_trade_max_lockup_hours"] = f"{lockup_h:g}"
+            updates["auto_trade_max_fair_age_mins"] = str(fair_age_m)
+            updates["auto_trade_max_daily_trades"] = str(max_daily_n)
     except ValueError as exc:
         return templates.TemplateResponse(
             request,
@@ -2388,20 +2601,30 @@ async def save_settings_modal(request: Request):
                 save_ok=False,
                 oob_settings_badge=False,
                 oob_watcher_toggle=False,
+                oob_auto_trade_toggle=False,
                 submitted_tz=display_tz or None,
                 submitted_custom=custom_tz,
                 submitted_gate_enabled=sub_gate_enabled,
                 submitted_max_hours=sub_max_hours,
                 submitted_min_mins=sub_min_mins,
+                submitted_auto_enabled=sub_auto_enabled,
+                submitted_auto_min_edge_pct=sub_auto_min_edge_pct,
+                submitted_auto_style=sub_auto_style,
+                submitted_auto_sizing=sub_auto_sizing,
+                submitted_auto_fixed_stake=sub_auto_fixed_stake,
+                submitted_auto_max_lockup=sub_auto_max_lockup,
+                submitted_auto_max_fair_age=sub_auto_max_fair_age,
+                submitted_auto_max_daily=sub_auto_max_daily,
             ),
         )
 
     db.set_app_settings(updates)
-    flash_msg = (
-        f"Saved! Display timezone set to {clean_tz}; watcher gate updated."
-        if has_gate_fields
-        else f"Saved! Display timezone set to {clean_tz}."
-    )
+    saved_parts = [f"Display timezone set to {clean_tz}"]
+    if has_gate_fields:
+        saved_parts.append("watcher gate updated")
+    if has_auto_fields:
+        saved_parts.append("paper auto-trade updated")
+    flash_msg = "Saved! " + "; ".join(saved_parts) + "."
     return templates.TemplateResponse(
         request,
         "partials/settings_modal.html",
@@ -2410,6 +2633,7 @@ async def save_settings_modal(request: Request):
             save_ok=True,
             oob_settings_badge=True,
             oob_watcher_toggle=has_gate_fields,
+            oob_auto_trade_toggle=has_auto_fields,
         ),
         headers={"HX-Trigger": "settingsUpdated"},
     )

@@ -1520,6 +1520,27 @@ def get_paper_order(order_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def count_daily_paper_auto_trades(utc_day: str | None = None) -> int:
+    """Count non-canceled paper buy orders placed by auto-trade on a UTC day (YYYY-MM-DD)."""
+    day_prefix = (utc_day or datetime.now(UTC).strftime("%Y-%m-%d")).strip()
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM paper_orders
+                WHERE strategy_group_id LIKE 'auto_trade:%'
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                  AND status != 'canceled'
+                  AND created_at LIKE ?
+                """,
+                (f"{day_prefix}%",),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+    except sqlite3.OperationalError:
+        return 0
+
+
 def get_resting_sell_contracts(
     mode: str,
     ticker: str,

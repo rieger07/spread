@@ -11,6 +11,7 @@ import websockets
 from spread import db, paper
 from spread import kalshi as kalshi_mod
 from spread.alerts import alert_manager
+from spread.autotrade import auto_trader
 from spread.config import settings
 from spread.kalshi import _parse_order_price_dollars, kalshi_client
 from spread.quoter import mm_engine
@@ -306,6 +307,15 @@ async def _process_ws_payload(
             except Exception as exc:
                 logger.warning("WS edge spike alert failed for %s: %s", ticker, exc)
             if kalshi_mod.TRADING_MODE == "paper":
+                try:
+                    await asyncio.to_thread(
+                        auto_trader.evaluate_ws_quote,
+                        ticker,
+                        final_bid,
+                        final_ask,
+                    )
+                except Exception as exc:
+                    logger.warning("WS auto-trade evaluation failed for %s: %s", ticker, exc)
                 await asyncio.to_thread(
                     paper.try_fill_resting_paper_orders_for_quote,
                     ticker,

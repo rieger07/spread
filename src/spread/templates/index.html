@@ -26,6 +26,9 @@
                         {% include "partials/quota_badge.html" %}
                         {% endwith %}
                         {% include "partials/watcher_toggle.html" %}
+                        {% with oob=false %}
+                        {% include "partials/auto_trade_toggle.html" %}
+                        {% endwith %}
                         {% include "partials/alerts_toggle.html" %}
                         {% with oob=false %}
                         {% include "partials/settings_badge.html" %}

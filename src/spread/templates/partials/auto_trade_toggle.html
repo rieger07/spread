@@ -1,0 +1,16 @@
+{% set at = auto_trade if auto_trade is defined else {} %}
+{% set at_cap = (at.daily_trades_used ~ '/' ~ at.max_daily_trades) if (at.max_daily_trades is defined and at.max_daily_trades > 0) else (at.daily_trades_used ~ ' today') %}
+{% set at_sizing = ('$' ~ at.fixed_stake_str ~ ' fixed') if at.sizing == 'fixed' else 'Kelly' %}
+{% if at.paper_mode %}
+<button id="auto-trade-toggle-btn" type="button" hx-post="/auto-trade/toggle" hx-swap="outerHTML" {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    title="Paper Auto-Trade · ≥{{ at.min_edge_pct }}% net edge · {{ at.style|capitalize }} · {{ at_sizing }} · {{ at_cap }}"
+    class="text-[11px] font-mono px-2 py-0.5 rounded border transition {{ 'bg-amber-950/70 text-amber-300 border-amber-700/80' if at.effective_enabled else 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200' }}">
+    Auto: {{ 'ON' if at.effective_enabled else 'OFF' }}
+</button>
+{% else %}
+<span id="auto-trade-toggle-btn" {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    title="Auto-Trade is restricted to PAPER mode only"
+    class="text-[11px] font-mono px-2 py-0.5 rounded border bg-zinc-900/60 text-zinc-500 border-zinc-800 cursor-not-allowed">
+    Auto: Paper Only
+</span>
+{% endif %}
