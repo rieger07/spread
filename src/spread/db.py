@@ -1513,6 +1513,30 @@ def get_paper_orders(
         return conn.execute(query, params).fetchall()
 
 
+def get_paper_resting_buy_locked() -> Decimal:
+    """Return total cost + fee currently locked in resting paper buy orders."""
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT cost_dollars, fee_dollars
+                FROM paper_orders
+                WHERE status = 'resting'
+                  AND COALESCE(order_action, 'buy') = 'buy'
+                """
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return Decimal("0.00")
+    total = sum(
+        (
+            Decimal(r["cost_dollars"]) + Decimal(r["fee_dollars"] or "0.00")
+            for r in rows
+        ),
+        Decimal("0.00"),
+    )
+    return total.quantize(Decimal("0.01"))
+
+
 def get_paper_order(order_id: int) -> sqlite3.Row | None:
     with get_conn() as conn:
         return conn.execute(

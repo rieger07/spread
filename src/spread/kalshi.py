@@ -712,36 +712,66 @@ class KalshiClient:
         *,
         balance: dict[str, Any] | None = None,
         fail_closed: bool = False,
+        now: datetime | None = None,
     ) -> Decimal:
-        """Return effective daily spend cap: min(MAX_DAILY_SPEND_DOLLARS, % of bankroll)."""
+        """Return effective daily spend cap: min(MAX_DAILY_SPEND_DOLLARS, % of start-of-day bankroll)."""
         dollar_cap = MAX_DAILY_SPEND_DOLLARS
         pct = float(MAX_DAILY_SPEND_PCT)
         if pct <= 0.0:
             return dollar_cap
 
-        bal = balance if balance is not None else self.get_balance()
-        if bal.get("cash") in (None, "—"):
-            if fail_closed:
-                raise RuntimeError(
-                    "Balance unavailable to evaluate MAX_DAILY_SPEND_PCT (fail-closed)"
+        ref_now = parse_utc_dt(now) or datetime.now(UTC)
+        base_key = f"daily_spend_base:{TRADING_MODE}:{ref_now.strftime('%Y-%m-%d')}"
+        bankroll: Decimal | None = None
+
+        saved_base = db.get_app_setting(base_key)
+        if saved_base is not None and str(saved_base).strip():
+            try:
+                parsed_base = Decimal(str(saved_base)).quantize(Decimal("0.01"))
+                if parsed_base >= Decimal("0.00"):
+                    bankroll = parsed_base
+            except Exception:
+                bankroll = None
+
+        if bankroll is None:
+            bal = balance if balance is not None else self.get_balance()
+            if bal.get("cash") in (None, "—"):
+                if fail_closed:
+                    raise RuntimeError(
+                        "Balance unavailable to evaluate MAX_DAILY_SPEND_PCT (fail-closed)"
+                    )
+                return dollar_cap
+
+            try:
+                cash = Decimal(str(bal["cash"]))
+                portfolio = (
+                    Decimal(str(bal["portfolio"]))
+                    if bal.get("portfolio") not in (None, "—")
+                    else Decimal("0.00")
                 )
-            return dollar_cap
+            except Exception as exc:
+                if fail_closed:
+                    raise RuntimeError(
+                        f"Invalid balance payload for MAX_DAILY_SPEND_PCT (fail-closed): {exc}"
+                    ) from exc
+                return dollar_cap
 
-        try:
-            cash = Decimal(str(bal["cash"]))
-            portfolio = (
-                Decimal(str(bal["portfolio"]))
-                if bal.get("portfolio") not in (None, "—")
-                else Decimal("0.00")
-            )
-        except Exception as exc:
-            if fail_closed:
-                raise RuntimeError(
-                    f"Invalid balance payload for MAX_DAILY_SPEND_PCT (fail-closed): {exc}"
-                ) from exc
-            return dollar_cap
+            if TRADING_MODE == "paper":
+                resting_locked = db.get_paper_resting_buy_locked()
+            else:
+                try:
+                    resting_locked = self.get_resting_buy_exposure_dollars()
+                except Exception:
+                    resting_locked = Decimal("0.00")
 
-        bankroll = max(Decimal("0.00"), cash + portfolio)
+            bankroll = max(
+                Decimal("0.00"), cash + portfolio + resting_locked
+            ).quantize(Decimal("0.01"))
+            try:
+                db.set_app_setting(base_key, f"{bankroll:.2f}")
+            except Exception:
+                pass
+
         pct_cap = (bankroll * Decimal(str(pct)) / Decimal("100")).quantize(
             Decimal("0.01"), rounding=ROUND_DOWN
         )

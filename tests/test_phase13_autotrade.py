@@ -478,6 +478,46 @@ class Phase13AutoTradeTests(unittest.TestCase):
             self.assertIn("No auto-trade evaluations recorded yet", r_clr.text)
             self.assertEqual(autotrade.auto_trader.get_recent_decisions(), [])
 
+    def test_daily_spend_pct_does_not_shrink_when_spending(self) -> None:
+        kalshi.MAX_DAILY_SPEND_DOLLARS = Decimal("500.00")
+        kalshi.MAX_DAILY_SPEND_PCT = 10.0
+        day1 = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+
+        # Record a $20.00 resting paper buy before cap check (cash drops to $80.00, portfolio $0.00)
+        db.record_paper_order(
+            ticker="KXNBAGAME-REST1",
+            strategy="maker_1c_2pct",
+            order_style="maker",
+            side="yes",
+            price="0.50",
+            contracts=Decimal("40"),
+            cost="20.00",
+            fair_prob=0.60,
+            status="resting",
+            fee_dollars="0.18",
+        )
+        self.assertEqual(db.get_paper_cash(), Decimal("79.82"))
+
+        # Resting escrow ($20.18) is included -> bankroll = $100.00 -> 10% cap = $10.00
+        cap1 = kalshi.kalshi_client.get_effective_daily_spend_cap(now=day1)
+        self.assertEqual(cap1, Decimal("10.00"))
+
+        # Record another filled order with fee -> cap remains anchored at $10.00 all day
+        db.record_paper_order(
+            ticker="KXNBAGAME-FILL1",
+            strategy="taker_3pct",
+            order_style="taker",
+            side="yes",
+            price="0.50",
+            contracts=Decimal("10"),
+            cost="5.00",
+            fair_prob=0.60,
+            status="filled",
+            fee_dollars="0.18",
+        )
+        cap2 = kalshi.kalshi_client.get_effective_daily_spend_cap(now=day1)
+        self.assertEqual(cap2, Decimal("10.00"))
+
 
 if __name__ == "__main__":
     unittest.main()
