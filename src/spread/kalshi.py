@@ -42,6 +42,7 @@ WEB_URL = settings.kalshi_web_url
 
 MAX_ORDER_DOLLARS = settings.max_order_dollars
 MAX_DAILY_SPEND_DOLLARS = settings.max_daily_spend_dollars
+MAX_DAILY_SPEND_PCT = settings.max_daily_spend_pct
 MIN_CASH_RESERVE_DOLLARS = settings.min_cash_reserve_dollars
 PREVENT_DUPLICATE_TICKER = settings.prevent_duplicate_ticker
 BALANCE_CACHE_TTL_SECONDS = settings.kalshi_balance_cache_ttl
@@ -705,6 +706,46 @@ class KalshiClient:
             return self.get_daily_spend_dollars(fail_closed=True), True
         except Exception:
             return db.get_local_daily_spend("prod"), False
+
+    def get_effective_daily_spend_cap(
+        self,
+        *,
+        balance: dict[str, Any] | None = None,
+        fail_closed: bool = False,
+    ) -> Decimal:
+        """Return effective daily spend cap: min(MAX_DAILY_SPEND_DOLLARS, % of bankroll)."""
+        dollar_cap = MAX_DAILY_SPEND_DOLLARS
+        pct = float(MAX_DAILY_SPEND_PCT)
+        if pct <= 0.0:
+            return dollar_cap
+
+        bal = balance if balance is not None else self.get_balance()
+        if bal.get("cash") in (None, "—"):
+            if fail_closed:
+                raise RuntimeError(
+                    "Balance unavailable to evaluate MAX_DAILY_SPEND_PCT (fail-closed)"
+                )
+            return dollar_cap
+
+        try:
+            cash = Decimal(str(bal["cash"]))
+            portfolio = (
+                Decimal(str(bal["portfolio"]))
+                if bal.get("portfolio") not in (None, "—")
+                else Decimal("0.00")
+            )
+        except Exception as exc:
+            if fail_closed:
+                raise RuntimeError(
+                    f"Invalid balance payload for MAX_DAILY_SPEND_PCT (fail-closed): {exc}"
+                ) from exc
+            return dollar_cap
+
+        bankroll = max(Decimal("0.00"), cash + portfolio)
+        pct_cap = (bankroll * Decimal(str(pct)) / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_DOWN
+        )
+        return min(dollar_cap, pct_cap)
 
     def _check_duplicate_ticker(self, ticker: str) -> str | None:
         if not PREVENT_DUPLICATE_TICKER:
@@ -1648,10 +1689,11 @@ class KalshiClient:
                     old_cost = Decimal(existing["cost_dollars"])
                     extra_cost = max(Decimal("0.00"), cost - old_cost)
                     spent = db.get_local_daily_spend("paper")
-                    if spent + extra_cost > MAX_DAILY_SPEND_DOLLARS:
+                    daily_cap = self.get_effective_daily_spend_cap(fail_closed=True)
+                    if spent + extra_cost > daily_cap:
                         return {
                             "ok": False,
-                            "error": f"Daily spend exceeds ${MAX_DAILY_SPEND_DOLLARS} cap",
+                            "error": f"Daily spend exceeds ${daily_cap} cap",
                         }
                     cash = db.get_paper_cash()
                     if cash - extra_cost < MIN_CASH_RESERVE_DOLLARS:
@@ -1688,15 +1730,6 @@ class KalshiClient:
                 old_cost = self._get_existing_order_cost(order_id)
                 extra_cost = max(Decimal("0.00"), cost - old_cost)
                 if extra_cost > Decimal("0.00"):
-                    try:
-                        spent = self.get_daily_spend_dollars(fail_closed=True)
-                    except RuntimeError as exc:
-                        return {"ok": False, "error": str(exc)}
-                    if spent + extra_cost > MAX_DAILY_SPEND_DOLLARS:
-                        return {
-                            "ok": False,
-                            "error": f"Daily spend ${spent + extra_cost} exceeds ${MAX_DAILY_SPEND_DOLLARS} cap",
-                        }
                     self.invalidate_balance_cache()
                     bal = self.get_balance()
                     if bal["configured"] == "false":
@@ -1708,6 +1741,18 @@ class KalshiClient:
                         return {
                             "ok": False,
                             "error": "Balance unavailable from Kalshi (fail-closed); retry shortly",
+                        }
+                    try:
+                        spent = self.get_daily_spend_dollars(fail_closed=True)
+                        daily_cap = self.get_effective_daily_spend_cap(
+                            balance=bal, fail_closed=True
+                        )
+                    except RuntimeError as exc:
+                        return {"ok": False, "error": str(exc)}
+                    if spent + extra_cost > daily_cap:
+                        return {
+                            "ok": False,
+                            "error": f"Daily spend ${spent + extra_cost} exceeds ${daily_cap} cap",
                         }
                     cash = Decimal(bal["cash"])
                     if cash - extra_cost < MIN_CASH_RESERVE_DOLLARS:
@@ -2200,17 +2245,6 @@ class KalshiClient:
                     ),
                 }
 
-            try:
-                spent = self.get_daily_spend_dollars(fail_closed=True)
-            except RuntimeError as exc:
-                return {"ok": False, "error": str(exc)}
-
-            if spent + cost + fee_total > MAX_DAILY_SPEND_DOLLARS:
-                return {
-                    "ok": False,
-                    "error": f"Daily spend ${spent + cost + fee_total} exceeds ${MAX_DAILY_SPEND_DOLLARS} cap",
-                }
-
             if TRADING_MODE != "paper" and self.configured:
                 self.invalidate_balance_cache()
 
@@ -2221,6 +2255,20 @@ class KalshiClient:
                 return {
                     "ok": False,
                     "error": "Balance temporarily unavailable or rate-limited by Kalshi (fail-closed); retry shortly",
+                }
+
+            try:
+                spent = self.get_daily_spend_dollars(fail_closed=True)
+                daily_cap = self.get_effective_daily_spend_cap(
+                    balance=bal, fail_closed=True
+                )
+            except RuntimeError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            if spent + cost + fee_total > daily_cap:
+                return {
+                    "ok": False,
+                    "error": f"Daily spend ${spent + cost + fee_total} exceeds ${daily_cap} cap",
                 }
 
             cash = Decimal(bal["cash"])
@@ -2674,12 +2722,13 @@ class KalshiClient:
                 }
 
             daily_spend = self.get_daily_spend_dollars(fail_closed=True)
-            if daily_spend + cost > MAX_DAILY_SPEND_DOLLARS:
+            daily_cap = self.get_effective_daily_spend_cap(fail_closed=True)
+            if daily_spend + cost > daily_cap:
                 return {
                     "ok": False,
                     "error": (
                         f"Daily spend cap exceeded: ${daily_spend:.2f} + ${cost:.2f} "
-                        f"> ${MAX_DAILY_SPEND_DOLLARS:.2f}"
+                        f"> ${daily_cap:.2f}"
                     ),
                 }
 

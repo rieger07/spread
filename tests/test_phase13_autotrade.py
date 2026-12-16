@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from spread import autotrade, db, kalshi, security
+from spread import autotrade, config, db, kalshi, security
 from spread.app import app
 
 
@@ -21,6 +21,7 @@ class Phase13AutoTradeTests(unittest.TestCase):
         self._orig_mode = kalshi.TRADING_MODE
         self._orig_max_order = kalshi.MAX_ORDER_DOLLARS
         self._orig_max_daily = kalshi.MAX_DAILY_SPEND_DOLLARS
+        self._orig_max_daily_pct = kalshi.MAX_DAILY_SPEND_PCT
         self._orig_min_reserve = kalshi.MIN_CASH_RESERVE_DOLLARS
         self._orig_enforce_depth = kalshi.ENFORCE_TAKER_DEPTH
         self._orig_allow_frac = kalshi.ALLOW_FRACTIONAL_CONTRACTS
@@ -34,6 +35,7 @@ class Phase13AutoTradeTests(unittest.TestCase):
         kalshi.TRADING_MODE = "paper"
         kalshi.MAX_ORDER_DOLLARS = Decimal("5.00")
         kalshi.MAX_DAILY_SPEND_DOLLARS = Decimal("50.00")
+        kalshi.MAX_DAILY_SPEND_PCT = 0.0
         kalshi.MIN_CASH_RESERVE_DOLLARS = Decimal("10.00")
         kalshi.ENFORCE_TAKER_DEPTH = False
         kalshi.ALLOW_FRACTIONAL_CONTRACTS = False
@@ -47,6 +49,7 @@ class Phase13AutoTradeTests(unittest.TestCase):
         kalshi.TRADING_MODE = self._orig_mode
         kalshi.MAX_ORDER_DOLLARS = self._orig_max_order
         kalshi.MAX_DAILY_SPEND_DOLLARS = self._orig_max_daily
+        kalshi.MAX_DAILY_SPEND_PCT = self._orig_max_daily_pct
         kalshi.MIN_CASH_RESERVE_DOLLARS = self._orig_min_reserve
         kalshi.ENFORCE_TAKER_DEPTH = self._orig_enforce_depth
         kalshi.ALLOW_FRACTIONAL_CONTRACTS = self._orig_allow_frac
@@ -357,6 +360,58 @@ class Phase13AutoTradeTests(unittest.TestCase):
             )
             self.assertEqual(save_prod.status_code, 200)
             self.assertIn("PAPER mode", save_prod.text)
+
+    def test_max_daily_spend_pct_enforces_stricter_cap(self) -> None:
+        cfg_default = config.load_settings(env={})
+        self.assertEqual(cfg_default.max_daily_spend_pct, 0.0)
+        cfg_custom = config.load_settings(env={"MAX_DAILY_SPEND_PCT": "15"})
+        self.assertEqual(cfg_custom.max_daily_spend_pct, 15.0)
+        with self.assertRaises(ValueError):
+            config.load_settings(env={"MAX_DAILY_SPEND_PCT": "120"})
+
+        # Bankroll = $100.00, dollar cap = $50.00
+        # 1) Pct = 3% -> pct_cap = $3.00 < $50.00 -> effective cap = $3.00
+        kalshi.MAX_DAILY_SPEND_DOLLARS = Decimal("50.00")
+        kalshi.MAX_DAILY_SPEND_PCT = 3.0
+        self.assertEqual(
+            kalshi.kalshi_client.get_effective_daily_spend_cap(), Decimal("3.00")
+        )
+
+        # 2) Pct = 80% -> pct_cap = $80.00 > $50.00 -> effective cap = $50.00
+        kalshi.MAX_DAILY_SPEND_PCT = 80.0
+        self.assertEqual(
+            kalshi.kalshi_client.get_effective_daily_spend_cap(), Decimal("50.00")
+        )
+
+        # 3) Order exceeding pct cap ($3.00) is blocked by place_guarded_order
+        kalshi.MAX_DAILY_SPEND_PCT = 3.0
+        self._seed_edge(ticker="KXNBAGAME-PCTCAP", fair_prob=0.65, kalshi_ask=0.50)
+        fake_quote = {
+            "bid": 0.48,
+            "ask": 0.50,
+            "no_bid": 0.50,
+            "no_ask": 0.52,
+            "fractional_enabled": False,
+        }
+        with patch.object(
+            kalshi.kalshi_client, "get_live_market_quote", return_value=fake_quote
+        ):
+            blocked = kalshi.kalshi_client.place_guarded_order(
+                ticker="KXNBAGAME-PCTCAP",
+                max_cost=Decimal("4.00"),
+                strategy_name="taker_3pct",
+                side="YES",
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertIn("$3.00 cap", blocked["error"])
+
+            allowed = kalshi.kalshi_client.place_guarded_order(
+                ticker="KXNBAGAME-PCTCAP",
+                max_cost=Decimal("2.50"),
+                strategy_name="taker_3pct",
+                side="YES",
+            )
+            self.assertTrue(allowed["ok"])
 
 
 if __name__ == "__main__":

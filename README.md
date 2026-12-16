@@ -37,6 +37,7 @@ Single-owner Kalshi vs. sportsbook edge scanner, live orderbook streamer, paper 
 
 - `MAX_ORDER_DOLLARS` (default `5.00`): Maximum notional per single order.
 - `MAX_DAILY_SPEND_DOLLARS` (default `15.00`): Daily cumulative spend cap across filled and resting orders.
+- `MAX_DAILY_SPEND_PCT` (default `0`, range `0`–`100`): Optional percentage-of-bankroll daily spend cap; when `> 0`, the effective daily cap is `min(MAX_DAILY_SPEND_DOLLARS, bankroll * pct / 100)`.
 - `MIN_CASH_RESERVE_DOLLARS` (default `10.00`): Minimum Kalshi available cash reserve required after placing an order.
 - `PREVENT_DUPLICATE_TICKER` (default `true`): Blocks duplicate open position / resting exposure on the same ticker unless explicitly closing/reducing.
 - **Two-Sided Order Placement & Server-Side Edge Floor:** Supports both `YES` and `NO` edges, validates integer contracts server-side, checks current orderbook net edge against exact Kalshi fee formula, and pops a confirmation modal (`#prod-confirm-modal`) before live submission.

@@ -216,7 +216,8 @@ class AutoTrader:
         bankroll = (cash + portfolio).quantize(Decimal("0.01"))
         deployable_cash = max(Decimal("0.00"), cash - kalshi_mod.MIN_CASH_RESERVE_DOLLARS)
         spent = kalshi_client.get_daily_spend_dollars(fail_closed=True)
-        remaining_daily = max(Decimal("0.00"), kalshi_mod.MAX_DAILY_SPEND_DOLLARS - spent)
+        daily_cap = kalshi_client.get_effective_daily_spend_cap(balance=bal, fail_closed=True)
+        remaining_daily = max(Decimal("0.00"), daily_cap - spent)
 
         _, strat = _strategy_for_style(style)
         fee_coeff = strat.maker_fee_rate if style == "maker" else strat.taker_fee_coeff

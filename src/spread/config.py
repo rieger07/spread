@@ -180,6 +180,7 @@ class Settings:
 
     max_order_dollars: Decimal
     max_daily_spend_dollars: Decimal
+    max_daily_spend_pct: float
     min_cash_reserve_dollars: Decimal
     prevent_duplicate_ticker: bool
 
@@ -391,6 +392,13 @@ def load_settings(
         "MAX_DAILY_SPEND_DOLLARS",
         "15.00",
         strictly_positive=True,
+    )
+    max_daily_spend_pct = _parse_float(
+        source.get("MAX_DAILY_SPEND_PCT"),
+        "MAX_DAILY_SPEND_PCT",
+        0.0,
+        min_value=0.0,
+        max_value=100.0,
     )
     min_cash_reserve_dollars = _parse_decimal(
         source.get("MIN_CASH_RESERVE_DOLLARS"),
@@ -886,6 +894,7 @@ def load_settings(
         paper_starting_cash=paper_starting_cash,
         max_order_dollars=max_order_dollars,
         max_daily_spend_dollars=max_daily_spend_dollars,
+        max_daily_spend_pct=max_daily_spend_pct,
         min_cash_reserve_dollars=min_cash_reserve_dollars,
         prevent_duplicate_ticker=prevent_duplicate_ticker,
         kalshi_api_key_id=kalshi_api_key_id,

@@ -166,10 +166,11 @@ def _sizing_context() -> dict[str, Any]:
     if (bankroll is None or bankroll <= Decimal("0.00")) and cash_dec is not None:
         bankroll = (cash_dec + portfolio_dec).quantize(Decimal("0.01"))
 
+    daily_cap = kalshi_client.get_effective_daily_spend_cap(balance=bal)
     remaining_daily = (
-        max(Decimal("0.00"), kalshi_mod.MAX_DAILY_SPEND_DOLLARS - spend)
+        max(Decimal("0.00"), daily_cap - spend)
         if verified
-        else kalshi_mod.MAX_DAILY_SPEND_DOLLARS
+        else daily_cap
     )
     return {
         "bankroll": bankroll,
@@ -1167,11 +1168,14 @@ def _tab_context(
 
 def _kpi_context() -> dict[str, Any]:
     spend, verified = kalshi_client.get_daily_spend_status()
+    bal = kalshi_client.get_balance()
+    daily_cap = kalshi_client.get_effective_daily_spend_cap(balance=bal)
     return {
-        "balance": kalshi_client.get_balance(),
+        "balance": bal,
         "daily_spend": float(spend),
         "daily_spend_verified": verified,
-        "max_daily_spend": float(kalshi_mod.MAX_DAILY_SPEND_DOLLARS),
+        "max_daily_spend": float(daily_cap),
+        "max_daily_spend_pct": float(kalshi_mod.MAX_DAILY_SPEND_PCT),
     }
 
 

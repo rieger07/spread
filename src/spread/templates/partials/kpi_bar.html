@@ -11,6 +11,9 @@
     <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
         <div class="text-xs text-zinc-400 mb-1">
             Daily Spend
+            {% if max_daily_spend_pct is defined and max_daily_spend_pct > 0 %}
+            <span class="text-[10px] font-mono text-zinc-500">({{ "%g"|format(max_daily_spend_pct) }}% cap)</span>
+            {% endif %}
             {% if daily_spend_verified is defined and not daily_spend_verified %}
             <span class="text-[10px] font-mono text-amber-400">(local)</span>
             {% endif %}

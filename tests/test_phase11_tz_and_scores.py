@@ -389,7 +389,7 @@ class Phase11TimezoneAndScoresTests(unittest.TestCase):
                 dash = client.get("/")
                 self.assertEqual(dash.status_code, 200)
                 self.assertIn("settings-modal-btn", dash.text)
-                self.assertIn("TZ: UTC", dash.text)
+                self.assertIn("Settings (UTC)", dash.text)
                 self.assertIn("settings-modal", dash.text)
 
                 # CSRF required for POST /settings
@@ -422,7 +422,7 @@ class Phase11TimezoneAndScoresTests(unittest.TestCase):
                 self.assertEqual(good_save.status_code, 200)
                 self.assertIn("Saved!", good_save.text)
                 self.assertIn('hx-swap-oob="outerHTML"', good_save.text)
-                self.assertIn("TZ: PST", good_save.text)
+                self.assertIn("Settings (PST)", good_save.text)
                 self.assertEqual(good_save.headers.get("HX-Trigger"), "settingsUpdated")
                 self.assertEqual(db.get_app_setting("display_timezone"), "America/Los_Angeles")
 
