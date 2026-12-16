@@ -42,6 +42,7 @@ class Phase13AutoTradeTests(unittest.TestCase):
 
         autotrade.auto_trader.last_trade_at = None
         autotrade.auto_trader.last_summary = ""
+        autotrade.auto_trader.clear_decisions()
 
     def tearDown(self) -> None:
         db.DB_PATH = self._orig_db_path
@@ -412,6 +413,70 @@ class Phase13AutoTradeTests(unittest.TestCase):
                 side="YES",
             )
             self.assertTrue(allowed["ok"])
+
+    def test_recent_decision_log_dedup_and_routes(self) -> None:
+        db.set_app_settings(
+            {
+                "auto_trade_enabled": "true",
+                "auto_trade_min_edge": "0.05",
+                "auto_trade_style": "taker",
+                "auto_trade_sizing": "fixed",
+                "auto_trade_fixed_stake": "2.00",
+                "auto_trade_max_lockup_hours": "24",
+                "auto_trade_max_fair_age_mins": "30",
+                "auto_trade_max_daily_trades": "5",
+            }
+        )
+        now = datetime.now(UTC)
+        self._seed_edge(
+            ticker="KXNBAGAME-LOGLOW",
+            side="YES",
+            fair_prob=0.52,
+            kalshi_ask=0.50,
+            commence_dt=now + timedelta(hours=2),
+            updated_dt=now,
+        )
+        # Two identical WS skips within 60s should collapse into count=2
+        autotrade.auto_trader.evaluate_ws_quote("KXNBAGAME-LOGLOW", 0.48, 0.50, now=now)
+        autotrade.auto_trader.evaluate_ws_quote(
+            "KXNBAGAME-LOGLOW", 0.48, 0.50, now=now + timedelta(seconds=15)
+        )
+        decisions = autotrade.auto_trader.get_recent_decisions()
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]["action"], "skipped")
+        self.assertEqual(decisions[0]["count"], 2)
+        self.assertIn("Net edge", decisions[0]["detail"])
+
+        secret = "test-decisions-pass-123"
+        env = {
+            "SPREAD_AUTH_MODE": "password",
+            "SPREAD_ADMIN_PASSWORD_HASH": security.hash_password(secret),
+            "SPREAD_SECRET_KEY": "s" * 48,
+            "SPREAD_COOKIE_SECURE": "false",
+            "SPREAD_DISABLE_STREAM": "true",
+        }
+        security.login_rate_limiter._attempts.clear()
+        with patch.dict(os.environ, env, clear=False), TestClient(app) as client:
+            login_page = client.get("/login")
+            csrf_login = login_page.text.split('name="csrf_token" value="')[1].split('"')[0]
+            client.post(
+                "/login",
+                data={"password": secret, "csrf_token": csrf_login},
+                follow_redirects=False,
+            )
+            dash = client.get("/")
+            csrf = dash.text.split('"X-CSRF-Token": "')[1].split('"')[0]
+            hdr = {"X-CSRF-Token": csrf}
+
+            r_get = client.get("/auto-trade/decisions")
+            self.assertEqual(r_get.status_code, 200)
+            self.assertIn("KXNBAGAME-LOGLOW", r_get.text)
+            self.assertIn("×2", r_get.text)
+
+            r_clr = client.post("/auto-trade/decisions/clear", headers=hdr)
+            self.assertEqual(r_clr.status_code, 200)
+            self.assertIn("No auto-trade evaluations recorded yet", r_clr.text)
+            self.assertEqual(autotrade.auto_trader.get_recent_decisions(), [])
 
 
 if __name__ == "__main__":

@@ -1595,6 +1595,25 @@ def toggle_auto_trade(request: Request):
     )
 
 
+@app.get("/auto-trade/decisions", response_class=HTMLResponse)
+def get_auto_trade_decisions(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "partials/auto_trade_decisions.html",
+        {"auto_trade_decisions": auto_trader.get_recent_decisions()},
+    )
+
+
+@app.post("/auto-trade/decisions/clear", response_class=HTMLResponse)
+def clear_auto_trade_decisions(request: Request):
+    auto_trader.clear_decisions()
+    return templates.TemplateResponse(
+        request,
+        "partials/auto_trade_decisions.html",
+        {"auto_trade_decisions": []},
+    )
+
+
 @app.post("/edges/{ticker}/dismiss", response_class=HTMLResponse)
 def dismiss_edge(
     request: Request,
@@ -2315,6 +2334,7 @@ def _settings_modal_context(
         ),
         "watcher": watcher_controller.status(),
         "auto_trade": auto_status,
+        "auto_trade_decisions": auto_trader.get_recent_decisions(tz_name=active_tz),
         "auto_trade_enabled": (
             auto_status["enabled"]
             if submitted_auto_enabled is None

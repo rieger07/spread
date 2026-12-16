@@ -152,6 +152,7 @@ table {
 .max-w-md { max-width: 28rem; }
 .max-w-lg { max-width: 32rem; }
 .max-w-2xl { max-width: 42rem; }
+.max-h-48 { max-height: 12rem; }
 .max-h-\[85vh\] { max-height: 85vh; }
 .min-h-screen { min-height: 100vh; }
 

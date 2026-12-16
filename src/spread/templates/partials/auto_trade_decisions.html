@@ -1,0 +1,48 @@
+<div id="auto-trade-decisions" class="space-y-1.5 bg-zinc-950/80 border border-zinc-800 rounded-lg p-2.5">
+    <div class="flex items-center justify-between gap-2">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+            Recent Auto-Trade Decisions ({{ auto_trade_decisions|length }})
+        </div>
+        <div class="flex items-center gap-1.5">
+            <button type="button" hx-get="/auto-trade/decisions" hx-target="#auto-trade-decisions" hx-swap="outerHTML"
+                class="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 text-[10px] font-mono">
+                Refresh
+            </button>
+            {% if auto_trade_decisions %}
+            <button type="button" hx-post="/auto-trade/decisions/clear" hx-target="#auto-trade-decisions" hx-swap="outerHTML"
+                class="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-700 text-zinc-400 border border-zinc-800 text-[10px] font-mono">
+                Clear
+            </button>
+            {% endif %}
+        </div>
+    </div>
+    {% if auto_trade_decisions %}
+    <div class="max-h-48 overflow-y-auto divide-y divide-zinc-800 text-[10px] font-mono">
+        {% for d in auto_trade_decisions %}
+        <div class="py-1.5 space-y-0.5">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div class="flex items-center gap-1.5">
+                    <span class="px-1.5 py-0.5 rounded border {{ 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' if d.action == 'placed' else ('bg-rose-950 text-rose-300 border-rose-800/70' if d.action == 'blocked' else 'bg-zinc-900 text-zinc-400 border-zinc-800') }}">
+                        {{ d.action|upper }}
+                    </span>
+                    <span class="px-1 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
+                        {{ d.source|upper }}
+                    </span>
+                    <span class="text-zinc-200">{{ d.ticker }}</span>
+                    <span class="text-zinc-400">{{ d.side }}</span>
+                    {% if d.count > 1 %}
+                    <span class="text-zinc-500">×{{ d.count }}</span>
+                    {% endif %}
+                </div>
+                <span class="text-zinc-500">{{ d.ts_display }}</span>
+            </div>
+            <div class="text-zinc-400">{{ d.detail }}</div>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <div class="text-[10px] font-mono text-zinc-500">
+        No auto-trade evaluations recorded yet in this session.
+    </div>
+    {% endif %}
+</div>

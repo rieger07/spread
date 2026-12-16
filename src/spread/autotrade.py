@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -162,6 +163,74 @@ class AutoTrader:
         self._lock = threading.Lock()
         self.last_trade_at: str | None = None
         self.last_summary: str = ""
+        self._decisions: deque[dict[str, Any]] = deque(maxlen=40)
+
+    def _record_decision(
+        self,
+        *,
+        ref_now: datetime,
+        source: str,
+        ticker: str,
+        side: str,
+        action: str,
+        reason_code: str,
+        detail: str,
+    ) -> None:
+        """Append a recent decision, deduping identical non-placed ticks within 60s."""
+        ts_iso = ref_now.isoformat()
+        if action != "placed":
+            for entry in reversed(self._decisions):
+                if (
+                    entry["source"] == source
+                    and entry["ticker"] == ticker
+                    and entry["side"] == side
+                    and entry["action"] == action
+                    and entry["reason_code"] == reason_code
+                ):
+                    prev_dt = time_utils.parse_utc_dt(entry["ts"])
+                    if prev_dt is not None and (ref_now - prev_dt) <= timedelta(seconds=60):
+                        entry["ts"] = ts_iso
+                        entry["detail"] = detail
+                        entry["count"] = int(entry.get("count", 1)) + 1
+                        return
+                    break
+
+        self._decisions.append(
+            {
+                "ts": ts_iso,
+                "source": source,
+                "ticker": ticker,
+                "side": side,
+                "action": action,
+                "reason_code": reason_code,
+                "detail": detail,
+                "count": 1,
+            }
+        )
+
+    def get_recent_decisions(
+        self, *, limit: int = 25, tz_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return newest-first recent auto-trade decisions formatted in display timezone."""
+        active_tz = tz_name or time_utils.get_display_timezone_name()
+        with self._lock:
+            items = list(self._decisions)[-limit:]
+        items.reverse()
+        out: list[dict[str, Any]] = []
+        for item in items:
+            out.append(
+                {
+                    **item,
+                    "ts_display": time_utils.format_display_short_ts(
+                        item["ts"], tz_name=active_tz
+                    ),
+                }
+            )
+        return out
+
+    def clear_decisions(self) -> None:
+        with self._lock:
+            self._decisions.clear()
 
     def get_config(self) -> dict[str, Any]:
         return resolve_auto_trade_config()
@@ -260,23 +329,69 @@ class AutoTrader:
         if max_daily > 0:
             used_today = db.count_daily_paper_auto_trades(ref_now.strftime("%Y-%m-%d"))
             if used_today >= max_daily:
+                self._record_decision(
+                    ref_now=ref_now,
+                    source=source,
+                    ticker=ticker,
+                    side=side,
+                    action="skipped",
+                    reason_code="daily_trade_cap",
+                    detail=f"Daily auto-trade cap reached ({used_today}/{max_daily})",
+                )
                 return {"action": "skipped", "reason": "daily_trade_cap"}
 
         commence_dt = time_utils.parse_utc_dt(commence_time)
         if commence_dt is None or commence_dt <= ref_now:
+            self._record_decision(
+                ref_now=ref_now,
+                source=source,
+                ticker=ticker,
+                side=side,
+                action="skipped",
+                reason_code="started_or_missing_commence",
+                detail="Event already started or missing start time",
+            )
             return {"action": "skipped", "reason": "started_or_missing_commence"}
 
         max_lockup = float(cfg["max_lockup_hours"])
         if max_lockup > 0.0:
             lockup_hours = (commence_dt - ref_now).total_seconds() / 3600.0
             if lockup_hours > max_lockup:
+                self._record_decision(
+                    ref_now=ref_now,
+                    source=source,
+                    ticker=ticker,
+                    side=side,
+                    action="skipped",
+                    reason_code="lockup_exceeded",
+                    detail=f"Lockup {lockup_hours:.1f}h > {max_lockup:g}h max",
+                )
                 return {"action": "skipped", "reason": "lockup_exceeded"}
 
         if source == "ws":
             updated_dt = time_utils.parse_utc_dt(updated_at)
             if updated_dt is None:
+                self._record_decision(
+                    ref_now=ref_now,
+                    source=source,
+                    ticker=ticker,
+                    side=side,
+                    action="skipped",
+                    reason_code="missing_fair_timestamp",
+                    detail="Missing sportsbook fair_prob timestamp",
+                )
                 return {"action": "skipped", "reason": "missing_fair_timestamp"}
+            age_mins = int((ref_now - updated_dt).total_seconds() // 60)
             if (ref_now - updated_dt) > timedelta(minutes=int(cfg["max_fair_age_mins"])):
+                self._record_decision(
+                    ref_now=ref_now,
+                    source=source,
+                    ticker=ticker,
+                    side=side,
+                    action="skipped",
+                    reason_code="stale_fair_prob",
+                    detail=f"Fair prob stale ({age_mins}m > {cfg['max_fair_age_mins']}m max)",
+                )
                 return {"action": "skipped", "reason": "stale_fair_prob"}
 
         style = str(cfg["style"])
@@ -286,6 +401,21 @@ class AutoTrader:
             style=style,
         )
         if price_dec is None or est_net_edge is None or est_net_edge < float(cfg["min_edge"]):
+            edge_desc = (
+                f"Net edge {est_net_edge * 100:+.1f}% < {cfg['min_edge_pct']:g}% min "
+                f"(fair {fair_prob * 100:.1f}% vs ask ${side_ask:.2f})"
+                if est_net_edge is not None
+                else f"Invalid live quote (ask ${side_ask:.2f})"
+            )
+            self._record_decision(
+                ref_now=ref_now,
+                source=source,
+                ticker=ticker,
+                side=side,
+                action="skipped",
+                reason_code="below_min_edge",
+                detail=edge_desc,
+            )
             return {"action": "skipped", "reason": "below_min_edge"}
 
         try:
@@ -298,9 +428,27 @@ class AutoTrader:
             )
         except Exception as exc:
             logger.warning("Auto-trade sizing failed for %s (%s): %s", ticker, side, exc)
+            self._record_decision(
+                ref_now=ref_now,
+                source=source,
+                ticker=ticker,
+                side=side,
+                action="blocked",
+                reason_code="sizing_error",
+                detail=f"Sizing failed: {exc}",
+            )
             return {"action": "blocked", "reason": str(exc)}
 
         if stake <= Decimal("0.00"):
+            self._record_decision(
+                ref_now=ref_now,
+                source=source,
+                ticker=ticker,
+                side=side,
+                action="skipped",
+                reason_code="zero_stake",
+                detail=f"Computed {cfg['sizing']} stake $0.00 (bankroll/cap limit)",
+            )
             return {"action": "skipped", "reason": "zero_stake"}
 
         strat_name, _ = _strategy_for_style(style)
@@ -315,19 +463,41 @@ class AutoTrader:
             strategy_group_id=f"auto_trade:{source}",
         )
         if not res.get("ok"):
+            err_text = str(res.get("error") or "blocked")
             logger.debug(
                 "Auto-trade (%s) blocked for %s (%s): %s",
                 source,
                 ticker,
                 side,
-                res.get("error"),
+                err_text,
             )
-            return {"action": "blocked", "reason": str(res.get("error") or "blocked")}
+            self._record_decision(
+                ref_now=ref_now,
+                source=source,
+                ticker=ticker,
+                side=side,
+                action="blocked",
+                reason_code="guardrail_blocked",
+                detail=err_text,
+            )
+            return {"action": "blocked", "reason": err_text}
 
         self.last_trade_at = ref_now.isoformat()
         self.last_summary = (
             f"Auto {style} {side} {ticker} @ ${res['price']} "
             f"({res['contracts']}x, ${res['cost']}) [{source}]"
+        )
+        self._record_decision(
+            ref_now=ref_now,
+            source=source,
+            ticker=ticker,
+            side=side,
+            action="placed",
+            reason_code="placed",
+            detail=(
+                f"{style.capitalize()} @ ${res['price']} ({res['contracts']}x, ${res['cost']}) · "
+                f"{est_net_edge * 100:+.1f}% edge (fair {fair_prob * 100:.1f}%)"
+            ),
         )
         logger.info("Paper auto-trade placed: %s", self.last_summary)
         return {"action": "placed", "order": res}
